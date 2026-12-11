@@ -279,8 +279,7 @@ class Query(MaskedExportQueryMixin, graphene.ObjectType):
             check_filter_lookups(info.context.user, Individual, ["location"])
             filters.append(Query._get_location_filters(parent_location, parent_location_level))
 
-        query = IndividualGQLType.get_queryset(None, info)
-        query = query.filter(*filters)
+        query = Individual.objects.filter(*filters)
 
         custom_filters = kwargs.get("customFilters", None)
         if custom_filters:
@@ -291,7 +290,9 @@ class Query(MaskedExportQueryMixin, graphene.ObjectType):
                 query,
             )
 
-        return gql_optimizer.query(query, info)
+        # The reader's scope is applied last, on what the filters returned: the export calls this resolver
+        # directly, and the connection field takes the marked result as scoped.
+        return IndividualGQLType.scoped_queryset(gql_optimizer.query(query, info), info)
 
     def resolve_individual_enrollment_summary(self, info, **kwargs):
         Query._check_permissions(info.context.user,
