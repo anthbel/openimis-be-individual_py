@@ -206,15 +206,20 @@ class DeleteIndividualMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation
 
         service = IndividualService(user)
 
+        # The first refused person is reported and the persons before it are not deleted.
         ids = data.get('ids')
         if ids:
             with transaction.atomic():
                 for identifier in ids:
                     obj_data = {'id': identifier}
                     if IndividualConfig.check_individual_delete:
-                        service.create_delete_task(obj_data)
+                        result = service.create_delete_task(obj_data)
                     else:
-                        service.delete(obj_data)
+                        result = service.delete(obj_data)
+                    if not result['success']:
+                        transaction.set_rollback(True)
+                        return result
+        return None
 
     class Input(OpenIMISMutation.Input):
         ids = graphene.List(graphene.UUID)

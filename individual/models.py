@@ -66,7 +66,7 @@ class Individual(HistoryModel):
             if cls._location_scoped(user):
                 return queryset.filter(
                     user_districts_match_individual | Q(Exists(cls._in_household_of(user, "id"))),
-                    ~cls._deleted_without_location("id"),
+                    cls._not_deleted_without_location(),
                 )
             individual_has_group = models.Q(("groupindividuals__group__isnull", False))
             user_districts_match_individual_group = LocationManager().build_user_location_filter_query(
@@ -103,14 +103,14 @@ class Individual(HistoryModel):
             group__location__isnull=False,
         )
 
-    @classmethod
-    def _deleted_without_location(cls, person):
-        """``Exists`` on the person the outer field ``person`` holds being soft-deleted with no location of their own
-        and no household with a location: no location places them in a location-scoped user's rows."""
+    @staticmethod
+    def _not_deleted_without_location():
+        """``Q`` on the persons a location can place in a location-scoped user's rows, read on their own row: a live
+        or located person is kept on its own columns, and a soft-deleted person with no location of their own is
+        kept only while a household of theirs has a location."""
         in_located_household = GroupIndividual.objects.filter(individual_id=OuterRef("id"),
                                                               group__location__isnull=False)
-        return Exists(cls.objects.filter(id=OuterRef(person), is_deleted=True, location__isnull=True)
-                      .filter(~Exists(in_located_household)))
+        return ~Q(is_deleted=True, location__isnull=True) | Q(Exists(in_located_household))
 
 
 class IndividualDataSourceUpload(HistoryModel):

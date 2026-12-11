@@ -147,9 +147,25 @@ class IndividualGQLType(MaskedFilterObjectType):
 
     @classmethod
     def get_queryset(cls, queryset, info):
+        if queryset is not None and getattr(queryset, _SCOPED_FOR, None) is info.context.user:
+            return queryset
         if lists_masked_reverse_relation(info, Individual, "Individual"):
             return Individual.objects.none()
         return Individual.get_queryset(queryset, info.context.user)
+
+    @classmethod
+    def scoped_queryset(cls, queryset, info):
+        """``cls.get_queryset(queryset, info)``, marked as scoped for the user of ``info``: the connection field
+        it is returned to applies the scope no second time. Only the returned object carries the mark; a
+        queryset derived from it is scoped again."""
+        scoped = cls.get_queryset(queryset, info)
+        setattr(scoped, _SCOPED_FOR, info.context.user)
+        return scoped
+
+
+# Instance attribute holding the user a queryset was scoped for (``IndividualGQLType.scoped_queryset``). QuerySet
+# clones do not copy instance attributes, so any filter, union or combination of a marked queryset is unmarked.
+_SCOPED_FOR = "_individual_scoped_for"
 
 
 class IndividualHistoryGQLType(MaskedFilterObjectType):

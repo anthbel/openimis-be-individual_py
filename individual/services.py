@@ -85,6 +85,38 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
     def delete(self, obj_data):
         return super().delete(obj_data)
 
+    def delete_instance(self, obj_):
+        """Deletes the person after ending each of its live memberships through ``GroupIndividualService``, under
+        the deleter's row scope; all of it is written or none. Refused while the person is the head or the primary
+        recipient of a household with other live members, and when a membership cannot be ended."""
+        with transaction.atomic():
+            memberships = list(GroupIndividual.objects.filter(individual_id=obj_.id, is_deleted=False)
+                               .select_related("group"))
+            for membership in memberships:
+                self._refuse_leaving_a_household_without_its_head(membership)
+            service = GroupIndividualService(self.user)
+            for membership in memberships:
+                error = ServiceError.from_dict(service.delete({"id": str(membership.id)}))
+                if error:
+                    error.reraise()
+            return super().delete_instance(obj_)
+
+    def _refuse_leaving_a_household_without_its_head(self, membership):
+        """Raises ValidationError, naming the household, when the membership holds its head or primary recipient
+        and the household has other live members."""
+        held = [label for label, holds in (
+            ("head", membership.role == GroupIndividual.Role.HEAD),
+            ("primary recipient", membership.recipient_type == GroupIndividual.RecipientType.PRIMARY),
+        ) if holds]
+        if not held:
+            return
+        others = GroupIndividual.objects.filter(group_id=membership.group_id, is_deleted=False) \
+            .exclude(id=membership.id)
+        if others.exists():
+            raise ValidationError(
+                f"the person is the {' and '.join(held)} of household {group_code(self.user, membership.group)}, "
+                "which has other members")
+
     @register_service_signal('individual_service.undo_delete')
     @check_authentication
     def undo_delete(self, obj_data):

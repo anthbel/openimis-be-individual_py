@@ -119,12 +119,12 @@ class MemberVisibilityTest(openIMISGraphQLTestCase):
         self.assertNotIn("Mviretired", {edge["node"]["individual"]["lastName"] for edge in far})
         self.assertIn("Mviretired", {edge["node"]["individual"]["lastName"] for edge in near})
 
-    def test_service_delete_of_a_person_leaves_the_membership(self):
+    def test_service_delete_of_a_person_ends_the_membership(self):
         person = self.member(self.unlocated_group, "Mviservice", GroupIndividual.Role.NOT_RELATED)
         result = IndividualService(self.admin).delete({"id": str(person.id)})
         self.assertTrue(result["success"], result)
         membership = GroupIndividual.objects.get(individual_id=person.id)
-        self.assertFalse(membership.is_deleted)
+        self.assertTrue(membership.is_deleted)
 
     def test_the_membership_export_lists_what_the_membership_list_lists_to_the_same_reader(self):
         self.member(self.located_group, "Mvihousehold", GroupIndividual.Role.SON)
