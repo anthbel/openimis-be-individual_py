@@ -9,10 +9,10 @@ from rest_framework.test import APITestCase
 from core.test_helpers import LogInHelper, create_test_interactive_user
 from individual import import_pipeline
 from individual.apps import IndividualConfig
-from individual.models import Individual, IndividualDataSource, IndividualDataSourceUpload
+from individual.models import Group, GroupIndividual, Individual, IndividualDataSource, IndividualDataSourceUpload
 from individual.services import IndividualImportService
 from individual.upload_columns import register_upload_columns, template_columns
-from individual.workflows.utils import check_dataframe_headers, remove_registered_columns_from_persons
+from individual.workflows.utils import check_dataframe_headers, remove_staged_columns_from_persons
 from workflow.exceptions import PythonWorkflowHandlerException
 
 BASE = {"first_name", "last_name", "dob", "location_name", "location_code", "id"}
@@ -88,6 +88,8 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
 
     ROW = {"first_name": "Head", "last_name": "Cols", "dob": "1990-01-01", "group_code": "COLS-1", "email": "a@b.c",
            "consent_note": "kept", "consent_a": "yes", "consent_given_at": "2026-01-01"}
+    # The person's json_ext: the row less the registered columns and the columns written to the person's own fields.
+    KEPT = {"group_code": "COLS-1", "email": "a@b.c", "consent_note": "kept"}
 
     @classmethod
     def setUpClass(cls):
@@ -112,8 +114,15 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
     def assert_off_the_person(self, row):
         row.refresh_from_db()
         self.assertEqual(row.json_ext, self.ROW)
-        kept = {key: value for key, value in self.ROW.items() if key not in ("consent_a", "consent_given_at")}
-        self.assertEqual(row.individual.json_ext, kept)
+        self.assertEqual(row.individual.json_ext, self.KEPT)
+
+    def assert_off_the_household(self, person):
+        household = Group(code="COLS-1")
+        household.save(user=self.user)
+        GroupIndividual(group=household, individual=person, role=GroupIndividual.Role.HEAD).save(user=self.user)
+        household.refresh_from_db()
+        self.assertEqual({key: household.json_ext.get(key) for key in self.KEPT}, self.KEPT)
+        self.assertFalse({"first_name", "last_name", "dob"} & set(household.json_ext))
 
     def test_the_pipeline_creates_the_person_without_them(self):
         row = self.staged()
@@ -121,12 +130,28 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
         self.assert_off_the_person(row)
 
     def test_the_sql_workflows_remove_them_from_the_persons_they_created(self):
+        row = self.staged(self.sql_created_person())
+        remove_staged_columns_from_persons(self.upload.id)
+        self.assert_off_the_person(row)
+
+    def sql_created_person(self):
+        """A person as the SQL workflows create it: the whole staged row copied into its json_ext."""
         individual = Individual(first_name="Head", last_name="Cols", dob="1990-01-01", json_ext=dict(self.ROW))
         individual.save(user=self.user)
-        row = self.staged(individual)
-        remove_registered_columns_from_persons(self.upload.id)
-        individual.refresh_from_db()
-        self.assert_off_the_person(row)
+        return individual
+
+    def test_a_household_of_a_person_the_pipeline_imported_holds_no_name_or_birth_date(self):
+        row = self.staged()
+        import_pipeline.import_chunk(str(self.user.id), [row.id])
+        row.refresh_from_db()
+        self.assert_off_the_household(row.individual)
+
+    def test_a_household_of_a_person_the_sql_workflows_imported_holds_no_name_or_birth_date(self):
+        person = self.sql_created_person()
+        self.staged(person)
+        remove_staged_columns_from_persons(self.upload.id)
+        person.refresh_from_db()
+        self.assert_off_the_household(person)
 
     def test_a_column_the_provider_removes_is_kept_off_even_when_it_no_longer_passes_the_header_check(self):
         class Closed(ConsentColumns):

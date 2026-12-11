@@ -47,8 +47,9 @@ def check_dataframe_headers(df_headers, schema, is_update=False):
         raise PythonWorkflowHandlerException("\n".join(errors))
 
 
-def remove_registered_columns_from_persons(upload_id):
-    """Removes the registered upload columns from the persons the SQL workflows created from the upload's rows.
+def remove_staged_columns_from_persons(upload_id):
+    """Removes the columns ``upload_columns.removed_columns`` keeps off the person (its own columns and the
+    registered upload columns) from the persons the SQL workflows created from the upload's rows.
 
     Those workflows copy the whole row into the person and link the row by that copy, so the columns are
     removed once the rows are linked; the rows keep them.
