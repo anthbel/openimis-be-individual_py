@@ -9,8 +9,11 @@ from rest_framework.test import APITestCase
 from core.test_helpers import LogInHelper, create_test_interactive_user
 from individual import import_pipeline
 from individual.apps import IndividualConfig
-from individual.models import Group, GroupIndividual, Individual, IndividualDataSource, IndividualDataSourceUpload
+from individual.models import (
+    Group, GroupIndividual, Individual, IndividualDataSource, IndividualDataSourceUpload, IndividualDataUploadRecords,
+)
 from individual.services import IndividualImportService
+from individual.signals.on_validation_import_valid_items import IndividualItemsImportTaskCompletionEvent
 from individual.upload_columns import register_upload_columns, template_columns
 from individual.workflows.utils import check_dataframe_headers, remove_staged_columns_from_persons
 from workflow.exceptions import PythonWorkflowHandlerException
@@ -90,6 +93,8 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
            "consent_note": "kept", "consent_a": "yes", "consent_given_at": "2026-01-01"}
     # The person's json_ext: the row less the registered columns and the columns written to the person's own fields.
     KEPT = {"group_code": "COLS-1", "email": "a@b.c", "consent_note": "kept"}
+    # The columns the import's group step reads to make the person the household's head and primary recipient.
+    HEAD = {"individual_role": "HEAD", "recipient_info": 1}
 
     @classmethod
     def setUpClass(cls):
@@ -105,8 +110,8 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
         self.upload = IndividualDataSourceUpload(source_name="columns", source_type="test")
         self.upload.save(user=self.user)
 
-    def staged(self, individual=None):
-        row = IndividualDataSource(upload=self.upload, individual=individual, json_ext=dict(self.ROW),
+    def staged(self, individual=None, extra=None):
+        row = IndividualDataSource(upload=self.upload, individual=individual, json_ext={**self.ROW, **(extra or {})},
                                    validations={"validation_errors": [], "row": 0})
         row.save(user=self.user)
         return row
@@ -116,13 +121,23 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
         self.assertEqual(row.json_ext, self.ROW)
         self.assertEqual(row.individual.json_ext, self.KEPT)
 
-    def assert_off_the_household(self, person):
-        household = Group(code="COLS-1")
-        household.save(user=self.user)
-        GroupIndividual(group=household, individual=person, role=GroupIndividual.Role.HEAD).save(user=self.user)
-        household.refresh_from_db()
-        self.assertEqual({key: household.json_ext.get(key) for key in self.KEPT}, self.KEPT)
-        self.assertFalse({"first_name", "last_name", "dob"} & set(household.json_ext))
+    def assert_off_the_imported_household(self, person):
+        """Runs the import's group step on the upload, with no approval task, and checks the household it makes of
+        ``person``: the head's columns are copied, its names and date of birth are not; the household's own
+        summary still names its head."""
+        record = IndividualDataUploadRecords(data_upload=self.upload, workflow="test",
+                                             json_ext={"group_aggregation_column": "group_code"})
+        record.save(user=self.user)
+        with mock.patch.object(IndividualConfig, "enable_maker_checker_for_group_upload", False):
+            IndividualItemsImportTaskCompletionEvent("test.test", record, str(self.upload.id), self.user) \
+                .run_group_step()
+        household = Group.objects.get(code="COLS-1", is_deleted=False)
+        membership = GroupIndividual.objects.get(group=household, is_deleted=False)
+        self.assertEqual((membership.individual_id, membership.role), (person.id, GroupIndividual.Role.HEAD))
+        self.assertEqual({key: household.json_ext.get(key) for key in ("email", "consent_note")},
+                         {"email": "a@b.c", "consent_note": "kept"})
+        self.assertFalse({"first_name", "last_name", "dob"} & set(household.json_ext), household.json_ext)
+        self.assertEqual(household.json_ext.get("head"), "Head Cols")
 
     def test_the_pipeline_creates_the_person_without_them(self):
         row = self.staged()
@@ -134,24 +149,24 @@ class UploadColumnsPersonTest(TestCase, RegisteredColumns):
         remove_staged_columns_from_persons(self.upload.id)
         self.assert_off_the_person(row)
 
-    def sql_created_person(self):
+    def sql_created_person(self, extra=None):
         """A person as the SQL workflows create it: the whole staged row copied into its json_ext."""
-        individual = Individual(first_name="Head", last_name="Cols", dob="1990-01-01", json_ext=dict(self.ROW))
+        individual = Individual(first_name="Head", last_name="Cols", dob="1990-01-01",
+                                json_ext={**self.ROW, **(extra or {})})
         individual.save(user=self.user)
         return individual
 
-    def test_a_household_of_a_person_the_pipeline_imported_holds_no_name_or_birth_date(self):
-        row = self.staged()
+    def test_a_household_the_pipeline_imported_holds_no_name_or_birth_date_of_its_head(self):
+        row = self.staged(extra=self.HEAD)
         import_pipeline.import_chunk(str(self.user.id), [row.id])
         row.refresh_from_db()
-        self.assert_off_the_household(row.individual)
+        self.assert_off_the_imported_household(row.individual)
 
-    def test_a_household_of_a_person_the_sql_workflows_imported_holds_no_name_or_birth_date(self):
-        person = self.sql_created_person()
-        self.staged(person)
+    def test_a_household_the_sql_workflows_imported_holds_no_name_or_birth_date_of_its_head(self):
+        person = self.sql_created_person(extra=self.HEAD)
+        self.staged(person, extra=self.HEAD)
         remove_staged_columns_from_persons(self.upload.id)
-        person.refresh_from_db()
-        self.assert_off_the_household(person)
+        self.assert_off_the_imported_household(person)
 
     def test_a_column_the_provider_removes_is_kept_off_even_when_it_no_longer_passes_the_header_check(self):
         class Closed(ConsentColumns):
