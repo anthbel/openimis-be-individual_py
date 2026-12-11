@@ -85,6 +85,14 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
     def delete(self, obj_data):
         return super().delete(obj_data)
 
+    def delete_instance(self, obj_):
+        """Deletes the person after ending each of its live memberships through ``GroupIndividual.delete``, which
+        realigns the household; all of it is written or none."""
+        with transaction.atomic():
+            for membership in GroupIndividual.objects.filter(individual_id=obj_.id, is_deleted=False):
+                membership.delete(user=self.user)
+            return super().delete_instance(obj_)
+
     @register_service_signal('individual_service.undo_delete')
     @check_authentication
     def undo_delete(self, obj_data):
