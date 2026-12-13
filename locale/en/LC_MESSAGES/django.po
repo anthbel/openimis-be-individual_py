@@ -175,8 +175,8 @@ msgid "individual.validation.validate_group_task_pending"
 msgstr "There is one task pending for the group %(group_id)s."
 
 #: individual/views.py:43
-msgid "Invalid file type. Allowed: .csv, .xls, .xlsx"
-msgstr "Invalid file type. Allowed: .csv, .xls, .xlsx"
+msgid "Invalid file type. Allowed: .csv, .xlsx"
+msgstr "Invalid file type. Allowed: .csv, .xlsx"
 
 #: individual/views.py:47
 msgid "Could not determine file type"

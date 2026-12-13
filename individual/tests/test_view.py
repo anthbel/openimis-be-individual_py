@@ -245,3 +245,47 @@ class TestView(APITestCase):
 
         mock_handler_instance.save_file.assert_not_called()
         mock_handler_instance.remove_file.assert_not_called()
+
+    def _post_named_file(self, name, content_type):
+        upload = SimpleUploadedFile(name, b"first_name,last_name\nA,B\n", content_type=content_type)
+        return self.client.post(self.upload_url, data={**self.upload_data, 'file': upload}, format='multipart')
+
+    @patch('individual.views.WorkflowService')
+    @patch('individual.views.IndividualImportService')
+    @patch('individual.views.DefaultStorageFileHandler')
+    def test_import_individuals_refuses_xls(self, mock_file_handler, mock_import_service, mock_workflow_service):
+        mock_workflow_service.get_workflows.return_value = {
+            'success': True, 'data': {'workflows': [{'id': 1, 'name': 'Test Workflow'}]}
+        }
+
+        mock_import_service.return_value.import_individuals.return_value = {'success': True, 'message': 'ok'}
+
+        response = self._post_named_file('households.xls', 'application/vnd.ms-excel')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data['error'], 'Invalid file type. Allowed: .csv, .xlsx')
+        mock_file_handler.return_value.save_file.assert_not_called()
+        mock_import_service.return_value.import_individuals.assert_not_called()
+
+    @patch('individual.views.WorkflowService')
+    @patch('individual.views.IndividualImportService')
+    @patch('individual.views.DefaultStorageFileHandler')
+    def test_import_individuals_accepts_xlsx(self, mock_file_handler, mock_import_service, mock_workflow_service):
+        mock_workflow_service.get_workflows.return_value = {
+            'success': True, 'data': {'workflows': [{'id': 1, 'name': 'Test Workflow'}]}
+        }
+        mock_import_service.return_value.import_individuals.return_value = {'success': True, 'message': 'ok'}
+
+        response = self._post_named_file(
+            'households.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        mock_import_service.return_value.import_individuals.assert_called_once()
+
+    def test_readers_and_pipeline_do_not_take_xls(self):
+        from individual.import_pipeline import SUPPORTED_CONTENT_TYPES
+        from individual.services import IndividualImportService
+
+        self.assertNotIn('application/vnd.ms-excel', SUPPORTED_CONTENT_TYPES)
+        self.assertNotIn('application/vnd.ms-excel', IndividualImportService.import_loaders)
