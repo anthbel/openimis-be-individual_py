@@ -687,8 +687,6 @@ class IndividualImportService:
         'text/csv': lambda f: upload_typing.read_csv(f),
         # .xlsx
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': lambda f: upload_typing.read_excel(f),
-        # .xls
-        'application/vnd.ms-excel': lambda f: upload_typing.read_excel(f),
         # .ods
         'application/vnd.oasis.opendocument.spreadsheet': lambda f: upload_typing.read_excel(f),
     }

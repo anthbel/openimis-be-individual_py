@@ -62,7 +62,6 @@ CSV_CONTENT_TYPE = "text/csv"
 SUPPORTED_CONTENT_TYPES = (
     CSV_CONTENT_TYPE,
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.ms-excel",
     "application/vnd.oasis.opendocument.spreadsheet",
 )
 PENDING_STATUSES = (

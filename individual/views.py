@@ -28,22 +28,20 @@ from workflow.services import WorkflowService
 logger = logging.getLogger(__name__)
 
 
-ALLOWED_EXTENSIONS = {".csv", ".xls", ".xlsx"}
+ALLOWED_EXTENSIONS = {".csv", ".xlsx"}
 ALLOWED_MIME_TYPES = {
     "text/csv",
-    "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 }
 
 mimetypes.add_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx")
-mimetypes.add_type("application/vnd.ms-excel", ".xls")
 
 
 def is_valid_file(import_file):
     """ Validate file extension and MIME type """
     file_extension = os.path.splitext(import_file.name)[1].lower()
     if file_extension not in ALLOWED_EXTENSIONS:
-        return False, _("Invalid file type. Allowed: .csv, .xls, .xlsx")
+        return False, _("Invalid file type. Allowed: .csv, .xlsx")
 
     file_mime_type, __ = mimetypes.guess_type(import_file.name)
     if not file_mime_type:
