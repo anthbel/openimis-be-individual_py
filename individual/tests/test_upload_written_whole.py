@@ -1,10 +1,13 @@
 """An upload asks ``group_service.precheck_upload`` before it writes a person; refused or stopped, it writes nothing."""
+import importlib.util
+import sys
+import types
 import uuid
 from unittest import mock
 
 from django.core.exceptions import ValidationError
 from django.db import DataError, OperationalError
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from core.service_signals import ServiceSignalBindType
 from core.signals import REGISTERED_SERVICE_SIGNALS, bind_service_signal
@@ -16,7 +19,9 @@ from individual.models import (
     IndividualDataUploadRecords,
 )
 from individual.services import GroupService, IndividualImportService, IndividualTaskCreatorService
+from individual.signals import on_validation_import_valid_items as handlers
 from individual.signals.on_validation_import_valid_items import BaseGroupColumnAggregationClass
+from tasks_management import services as task_services
 from tasks_management.models import Task, TaskExecutor, TaskFlow, TaskFlowStep, TaskGroup
 from tasks_management.services import TaskService
 from workflow.services import WorkflowService
@@ -317,6 +322,107 @@ class FlowApprovalTest(PartialApprovalTest):
         self.assertEqual(self.open_task.status, Task.Status.COMPLETED)
 
 
+class VotesAfterAFailureTest(UploadFixtures, TestCase):
+    """Votes on an upload that an earlier vote or task failed: persons row by row, then the task of their groups."""
+
+    def setUp(self):
+        super().setUp()
+        self.other, self.third = self.person("Other"), self.person("Third")
+        task_group = TaskGroup(code="whole-any", completion_policy="ANY", json_ext={
+            "task_sources": ["import_valid_items", "import_group_valid_items"]})
+        task_group.save(user=self.user)
+        TaskExecutor(task_group=task_group, user=self.user).save(user=self.user)
+
+    def vote(self, task, verdict):
+        with self.group_approval(True):
+            TaskService(self.user).resolve_task({"id": str(task.id), "business_status": {str(self.user.id): verdict}})
+
+    def accept_persons(self, task, *persons):
+        self.vote(task, {"ACCEPT": [str(row.id) for row in IndividualDataSource.objects.filter(
+            upload_id=task.json_ext["data_upload_id"], json_ext__ID__in=[str(person.id) for person in persons])]})
+
+    def accept_group(self, task, code):
+        self.vote(task, {"ACCEPT": [str(GroupDataSource.objects.get(
+            upload_id=task.json_ext["data_upload_id"], json_ext__code=code).id)]})
+
+    def group_task(self, upload):
+        return Task.objects.get(business_event=IndividualConfig.validation_import_group_valid_items,
+                                json_ext__data_upload_id=str(upload.id))
+
+    def assert_open(self, task):
+        task.refresh_from_db()
+        self.assertEqual((task.status, "completion_error" in task.json_ext), (Task.Status.ACCEPTED, False))
+
+    def assert_upload_failed(self, upload):
+        self.assertEqual(IndividualDataSourceUpload.objects.get(id=upload.id).status, Status.FAIL)
+
+    def group_members(self, code):
+        return set(GroupIndividual.objects.filter(group__code=code, is_deleted=False).values_list(
+            "individual_id", flat=True))
+
+    def stopped_group_task(self, upload, task):
+        """The task of the first person's group, stopped by an error."""
+        self.accept_persons(task, self.newcomer)
+        group_task = self.group_task(upload)
+        with mock.patch.object(GroupService, "create", side_effect=RuntimeError("group service down")):
+            self.vote(group_task, "APPROVED")
+        self.assert_failed(group_task, "group service down")
+        self.assert_upload_failed(upload)
+
+    def assert_group_task_completes_after_a_vote_on(self, failing_person, reason, **values):
+        upload = self.upload(self.row(self.newcomer, "WHOLE-H"), self.row(failing_person, "WHOLE-NEW", **values))
+        task = self.task(upload)
+        self.accept_persons(task, self.newcomer)
+        self.accept_persons(task, failing_person)
+        self.assert_failed(task, reason)
+        self.assert_upload_failed(upload)
+        group_task = self.group_task(upload)
+        self.vote(group_task, "APPROVED")
+        group_task.refresh_from_db()
+        self.assertEqual((group_task.status, "completion_error" in group_task.json_ext),
+                         (Task.Status.COMPLETED, False))
+        self.assertEqual(self.members(), {self.head.id, self.newcomer.id})
+
+    def test_a_group_task_completes_after_a_vote_that_names_an_unknown_person(self):
+        unknown = Individual(id=uuid.uuid4(), first_name="Unknown")
+        self.assert_group_task_completes_after_a_vote_on(unknown, "Invalid entries")
+
+    def test_a_group_task_completes_after_a_vote_stopped_by_an_error(self):
+        self.assert_group_task_completes_after_a_vote_on(self.other, NOT_SAVED, dob="not a date")
+
+    def test_a_group_task_voted_row_by_row_writes_each_group_after_a_failed_vote(self):
+        upload = self.upload(self.row(self.newcomer, "WHOLE-H"), self.row(self.third, "WHOLE-T"),
+                             self.row(self.other, "WHOLE-NEW", dob="not a date"))
+        task = self.task(upload)
+        self.accept_persons(task, self.newcomer, self.third)
+        self.accept_persons(task, self.other)
+        self.assert_failed(task, NOT_SAVED)
+        group_task = self.group_task(upload)
+        self.accept_group(group_task, "WHOLE-H")
+        self.assertEqual(self.members(), {self.head.id, self.newcomer.id})
+        self.assert_open(group_task)
+        self.accept_group(group_task, "WHOLE-T")
+        self.assertEqual(self.group_members("WHOLE-T"), {self.third.id})
+        self.assert_open(group_task)
+
+    def test_two_votes_in_a_row_leave_the_task_open_after_a_stopped_group_task(self):
+        upload = self.upload(self.row(self.newcomer, "WHOLE-NEW"), self.row(self.other), self.row(self.third))
+        task = self.task(upload)
+        self.stopped_group_task(upload, task)
+        for person in (self.other, self.third):
+            self.accept_persons(task, person)
+            self.assertEqual(self.stored(person)[0][0], "Uploaded")
+            self.assert_open(task)
+
+    def test_a_vote_that_fails_after_a_stopped_group_task_closes_its_task(self):
+        unknown = Individual(id=uuid.uuid4(), first_name="Unknown")
+        upload = self.upload(self.row(self.newcomer, "WHOLE-NEW"), self.row(unknown))
+        task = self.task(upload)
+        self.stopped_group_task(upload, task)
+        self.accept_persons(task, unknown)
+        self.assert_failed(task, "Invalid entries")
+
+
 class GroupsWrittenApartTest(UploadFixtures, TestCase):
     """Groups written after their individuals, by the group task or by the last task of a queued import."""
 
@@ -415,3 +521,12 @@ class FailureReasonTest(TestCase):
         self.assertEqual(import_pipeline.failure_reason(DataError('invalid value "not " for "YYYY"')), NOT_SAVED)
         self.assertEqual(import_pipeline.failure_reason(ValidationError(["one", "two"])), "one; two")
         self.assertEqual(import_pipeline.failure_reason(ValueError("three")), "three")
+
+
+class TasksManagementNamesTest(SimpleTestCase):
+    def test_the_handlers_load_with_the_public_names_of_tasks_management(self):
+        public = types.ModuleType(task_services.__name__)
+        vars(public).update({name: value for name, value in vars(task_services).items() if name[0] != "_"})
+        spec = importlib.util.find_spec(handlers.__name__)
+        with mock.patch.dict(sys.modules, {task_services.__name__: public}):
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))

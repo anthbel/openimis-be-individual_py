@@ -189,7 +189,9 @@ status is `FAIL`, `error` holds the reason, and the approval task is `FAILED` wi
 `completion_error` of its `json_ext`. The signal is sent before the first individual is written, with the groups
 the file names. Three cases write in more than one transaction: a partial approval writes each vote on its own, a
 group task writes the groups once it is approved, after the individuals, and an import queued to celery writes its
-individuals chunk by chunk, then all its groups together.
+individuals chunk by chunk, then all its groups together. The task of a queued import is `COMPLETED` once its
+chunks are queued, and stays so when a chunk or the groups then fail: only the upload is `FAIL`, with the reason in
+`error`.
 The reporting index receives the individuals once they are committed.
 
 ## Upload visibility

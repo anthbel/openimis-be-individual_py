@@ -23,7 +23,7 @@ from individual.models import (
 from individual.services import GroupService
 from tasks_management.apps import TasksManagementConfig
 from tasks_management.models import Task
-from tasks_management.services import TaskService, _fail_completed_task
+from tasks_management.services import TaskService
 from workflow.services import WorkflowService
 
 logger = logging.getLogger(__name__)
@@ -456,6 +456,14 @@ class IndividualItemsUploadTaskCompletionEvent(BaseGroupColumnAggregationClass):
         self._clean_json_ext()
 
 
+def _fail_task(task_id, user, reason):
+    """Sets the task FAILED, with ``reason`` under ``completion_error`` of its json_ext."""
+    task = Task.objects.get(id=task_id)
+    task.status = Task.Status.FAILED
+    task.json_ext = {**(task.json_ext or {}), 'completion_error': reason}
+    task.save(user=user)
+
+
 def _fail_upload_and_task(upload_record, task_id, user, exc):
     """Marks the upload FAIL and its task FAILED, with the same reason."""
     reason = failure_reason(exc)
@@ -464,16 +472,22 @@ def _fail_upload_and_task(upload_record, task_id, user, exc):
     data_upload.error = failure_error(data_upload.id, {"Task Resolve": reason})
     # Todo: this should be changed to system user
     data_upload.save(username=data_upload.user_updated.username)
-    _fail_completed_task(task_id, user, reason)
+    _fail_task(task_id, user, reason)
 
 
-def _fail_task_of_refused_rows(upload_record, task_id, user):
+def _upload_outcome(upload_record):
+    """The stored ``(status, error)`` of the upload."""
+    return IndividualDataSourceUpload.objects.values_list('status', 'error').get(id=upload_record.data_upload_id)
+
+
+def _fail_task_of_refused_rows(upload_record, task_id, user, before):
     """A workflow that refuses rows writes none and does not raise: it marks the upload FAIL, with the rows under
-    ``errors``. Its task is then FAILED too."""
-    upload = IndividualDataSourceUpload.objects.get(id=upload_record.data_upload_id)
-    if upload.status == IndividualDataSourceUpload.Status.FAIL:
-        refused = (upload.error or {}).get('errors') or {}
-        _fail_completed_task(task_id, user, str(refused.get('error') or NOT_SAVED))
+    ``errors``. Its task is then FAILED too. ``before`` is the upload's outcome ahead of the run: an upload that
+    another task failed keeps it, and the task of this run stays as it is."""
+    status, error = outcome = _upload_outcome(upload_record)
+    if status == IndividualDataSourceUpload.Status.FAIL and outcome != before:
+        refused = (error or {}).get('errors') or {}
+        _fail_task(task_id, user, str(refused.get('error') or NOT_SAVED))
 
 
 def on_task_complete_action(business_event, **kwargs):
@@ -498,6 +512,7 @@ def on_task_complete_action(business_event, **kwargs):
     try:
         completion_user = User.objects.get(id=data['user']['id'])
         upload_record = IndividualDataUploadRecords.objects.get(id=task['entity_id'])
+        before = _upload_outcome(upload_record)
 
         # A task that followed an approval flow accumulated its per-record
         # verdicts across every step. accepted=None below means "no filter,
@@ -552,7 +567,7 @@ def on_task_complete_action(business_event, **kwargs):
                 )
         else:
             raise ValueError(f"Business event {business_event} doesn't have assigned workflow.")
-        _fail_task_of_refused_rows(upload_record, task['id'], completion_user)
+        _fail_task_of_refused_rows(upload_record, task['id'], completion_user, before)
     except Exception as exc:
         if upload_record:
             _fail_upload_and_task(upload_record, task['id'], completion_user, exc)
@@ -585,9 +600,10 @@ def _delete_rejected(uuids_list, task_source):
 def _complete_task_for_accepted(_task, accept, user):
     """Writes the rows a vote accepts; refused or stopped, the vote writes none and ends the upload and its task."""
     upload_record = IndividualDataUploadRecords.objects.get(id=_task.entity_id)
+    before = _upload_outcome(upload_record)
     try:
         _write_accepted(_task, upload_record, accept, user)
-        _fail_task_of_refused_rows(upload_record, _task.id, user)
+        _fail_task_of_refused_rows(upload_record, _task.id, user, before)
     except Exception as exc:
         _fail_upload_and_task(upload_record, _task.id, user, exc)
         raise
