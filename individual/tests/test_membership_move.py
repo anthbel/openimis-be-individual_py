@@ -86,48 +86,55 @@ class MembershipMoveTest(TestCase, MoveFixtures):
     def move(self, membership, **fields):
         return self.service.update({"id": str(membership.id), "group_id": str(self.joined.id), **fields})
 
-    def test_the_new_membership_keeps_what_the_former_one_held(self):
+    def test_the_new_membership_keeps_the_person_and_the_json_ext(self):
         result = self.move(self.son)
         self.assertTrue(result["success"], result)
         membership, = self.live(self.son.individual_id)
         self.assertEqual(str(membership.id), result["data"]["id"])
-        self.assertEqual(
-            (membership.group_id, membership.role, membership.recipient_type, membership.json_ext),
-            (self.joined.id, Role.SON, RecipientType.PRIMARY, {"since": "2020"}))
+        self.assertEqual((membership.group_id, membership.json_ext), (self.joined.id, {"since": "2020"}))
         self.assertEqual(self.places(self.left), {"Head": (Role.HEAD, RecipientType.PRIMARY)})
 
-    def test_a_secondary_recipient_stays_one_in_a_household_with_a_primary_recipient(self):
+    def test_the_role_and_the_recipient_type_stay_in_the_household_left(self):
         self.member(self.joined, "Host", Role.HEAD)
-        self.assertTrue(self.move(self.son)["success"])
-        self.assertEqual(self.places(self.joined), {
-            "Host": (Role.HEAD, RecipientType.PRIMARY), "Son": (Role.SON, RecipientType.SECONDARY)})
-
-    def test_the_call_changes_the_role_and_the_recipient_type(self):
-        self.member(self.joined, "Host", Role.HEAD)
-        result = self.move(self.son, individual_id=str(self.son.individual_id), role="BROTHER", recipient_type=None)
-        self.assertTrue(result["success"], result)
-        self.assertEqual(self.places(self.joined)["Son"], (Role.BROTHER, None))
-
-    def test_a_head_keeps_the_places_no_one_holds_in_the_household_joined(self):
-        self.assertTrue(self.move(self.head)["success"])
-        self.assertEqual(self.places(self.joined), {"Head": (Role.HEAD, RecipientType.PRIMARY)})
-
-    def test_a_head_leaves_the_head_and_primary_recipient_of_the_household_joined_in_place(self):
-        self.member(self.joined, "Host", Role.HEAD)
-        for name, given in (("left out", {}), ("sent as read", {"role": "HEAD", "recipient_type": "PRIMARY"})):
+        for membership, name in ((self.son, "Son"), (self.head, "Head")):
             with self.subTest(name):
-                newcomer = self.member(self.household(f"MV {name}"), name, Role.HEAD)
-                result = self.move(newcomer, **given)
+                result = self.move(membership, individual_id=str(membership.individual_id))
                 self.assertTrue(result["success"], result)
                 places = self.places(self.joined)
-                self.assertEqual(places["Host"], (Role.HEAD, RecipientType.PRIMARY))
-                self.assertEqual(places[name], (None, None))
+                self.assertEqual((places[name], places["Host"]), ((None, None), (Role.HEAD, RecipientType.PRIMARY)))
 
-    def test_a_role_changed_to_head_by_the_call_replaces_the_head(self):
+    def test_the_new_membership_takes_the_role_and_the_recipient_type_the_call_gives(self):
         self.member(self.joined, "Host", Role.HEAD)
-        self.assertTrue(self.move(self.son, role="HEAD")["success"])
-        places = self.places(self.joined)
-        self.assertEqual((places["Son"][0], places["Host"][0]), (Role.HEAD, None))
+        for given, place in (({"role": "BROTHER"}, (Role.BROTHER, None)),
+                             ({"recipient_type": "SECONDARY"}, (None, RecipientType.SECONDARY)),
+                             ({"role": "SON", "recipient_type": None}, (Role.SON, None))):
+            with self.subTest(given=given):
+                name = f"Newcomer {len(self.places(self.joined))}"
+                newcomer = self.member(self.household(f"MV {name}"), name, Role.SPOUSE, RecipientType.SECONDARY)
+                self.assertTrue(self.move(newcomer, **given)["success"])
+                self.assertEqual(self.places(self.joined)[name], place)
+
+    def test_the_only_member_of_the_household_joined_is_its_head_and_primary_recipient(self):
+        self.assertTrue(self.move(self.son)["success"])
+        self.assertEqual(self.places(self.joined), {"Son": (Role.HEAD, RecipientType.PRIMARY)})
+
+    def test_a_head_given_by_the_call_replaces_the_head(self):
+        self.member(self.joined, "Host", Role.HEAD)
+        for membership, name, replaced in ((self.son, "Son", "Host"), (self.head, "Head", "Son")):
+            with self.subTest(name):
+                self.assertTrue(self.move(membership, role="HEAD")["success"])
+                places = self.places(self.joined)
+                self.assertEqual((places[name][0], places[replaced][0]), (Role.HEAD, None))
+
+    def test_an_update_in_the_household_keeps_the_role_and_the_recipient_type(self):
+        for group in ({}, {"group_id": str(self.left.id)}):
+            with self.subTest(group=group):
+                result = self.service.update({
+                    "id": str(self.son.id), "individual_id": str(self.son.individual_id), **group})
+                self.assertTrue(result["success"], result)
+                membership, = self.live(self.son.individual_id)
+                self.assertEqual((membership.id, membership.role, membership.recipient_type),
+                                 (self.son.id, Role.SON, RecipientType.SECONDARY))
 
     def test_an_update_without_a_household_keeps_it(self):
         for name, group in (("left out", {}), ("null", {"group_id": None})):
@@ -199,7 +206,7 @@ class CreateGroupAndMoveTest(TestCase, MoveFixtures):
     def test_the_person_is_in_the_new_household_only(self):
         result = self.service.create(self.payload(self.son))
         self.assertTrue(result["success"], result)
-        group = self.assert_moved(self.son, (Role.SON, RecipientType.PRIMARY))
+        group = self.assert_moved(self.son, (Role.HEAD, RecipientType.PRIMARY))
         self.assertEqual(result["data"]["id"], str(group.id))
         self.assertNotIn("Son", self.places(self.left))
 
@@ -242,7 +249,7 @@ class CreateGroupAndMoveTest(TestCase, MoveFixtures):
                          (Task.Status.RECEIVED, "CreateGroupAndMoveIndividualService.create", before))
         task = self.approve(task)
         self.assertEqual(task.status, Task.Status.COMPLETED, task.json_ext)
-        group = self.assert_moved(self.son, (Role.SON, RecipientType.SECONDARY))
+        group = self.assert_moved(self.son, (None, None))
         self.assertEqual(self.places(group)["Other"], (Role.HEAD, RecipientType.PRIMARY))
 
     def test_an_approved_move_of_a_membership_ended_since_fails_and_creates_no_household(self):
@@ -264,8 +271,8 @@ class MembershipMoveMutationTest(openIMISGraphQLTestCase, MoveFixtures):
         rights = ["gql_group_create_perms", "gql_group_update_perms"]
         self.village = create_test_village({"name": "Move village", "code": "MvV"})
         self.editor = create_right_only_user("move_editor", rights, [self.village.parent.parent.code])
-        elsewhere = create_test_village({"name": "Move elsewhere", "code": "MvE"})
-        self.outsider = create_right_only_user("move_outsider", rights, [elsewhere.parent.parent.code])
+        self.elsewhere = create_test_village({"name": "Move elsewhere", "code": "MvE"})
+        self.outsider = create_right_only_user("move_outsider", rights, [self.elsewhere.parent.parent.code])
 
     def mutate(self, name, fields, user=None):
         token = BaseTestContext(user=user or self.editor).get_jwt()
@@ -291,6 +298,19 @@ class MembershipMoveMutationTest(openIMISGraphQLTestCase, MoveFixtures):
                                  (self.son.id, self.left.id, Role.BROTHER))
                 self.assertEqual(Task.objects.count(), tasks + required)
 
+    def test_a_household_changed_without_a_role_leaves_it_empty(self):
+        self.member(self.joined, "Host", Role.HEAD)
+        daughter = self.member(self.left, "Daughter", Role.DAUGHTER, RecipientType.SECONDARY)
+        for required, moved, name in ((False, self.son, "Son"), (True, daughter, "Daughter")):
+            with self.subTest(approval=required), self.approval(required):
+                log = self.mutate("editIndividualInGroup", f'id: "{moved.id}" groupId: "{self.joined.id}" '
+                                                           f'individualId: "{moved.individual_id}"')
+                self.assertEqual(log.status, MutationLog.SUCCESS, log.error)
+                if required:
+                    TaskService(self.user).complete_task({"id": Task.objects.latest("date_created").id})
+                places = self.places(self.joined)
+                self.assertEqual((places[name], places["Host"]), ((None, None), (Role.HEAD, RecipientType.PRIMARY)))
+
     def test_create_group_and_move_individual(self):
         for required in (True, False):
             with self.subTest(approval=required), self.approval(required):
@@ -310,3 +330,15 @@ class MembershipMoveMutationTest(openIMISGraphQLTestCase, MoveFixtures):
                                   f'code: "MV-NEW" groupIndividualId: "{self.son.id}"', self.outsider)
                 self.assertEqual(log.status, MutationLog.ERROR)
                 self.assertEqual((self.written(), Task.objects.count()), (before, tasks))
+
+    def test_a_household_outside_the_users_locations_is_not_created(self):
+        fields = f'code: "MV-NEW" groupIndividualId: "{self.son.id}" locationId: '
+        for required in (True, False):
+            with self.subTest(approval=required), self.approval(required):
+                before, tasks = self.written(), Task.objects.count()
+                log = self.mutate("createGroupAndMoveIndividual", f"{fields}{self.elsewhere.id}")
+                self.assertEqual(log.status, MutationLog.ERROR)
+                self.assertIn("unauthorized.location", log.error)
+                self.assertEqual((self.written(), Task.objects.count()), (before, tasks))
+                log = self.mutate("createGroupAndMoveIndividual", f"{fields}{self.village.id}")
+                self.assertEqual(log.status, MutationLog.SUCCESS, log.error)

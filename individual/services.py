@@ -1,4 +1,3 @@
-import copy
 import logging
 from datetime import datetime as py_datetime
 import json
@@ -454,10 +453,6 @@ class CreateGroupAndMoveIndividualService(CreateCheckerLogicServiceMixin):
 
 class GroupIndividualService(BaseService, UpdateCheckerLogicServiceMixin):
     OBJECT_TYPE = GroupIndividual
-    # What a membership passes on to the one that replaces it when the person moves to another household.
-    MOVED_FIELDS = ('individual_id', 'role', 'recipient_type', 'json_ext')
-    # The places one member at most holds in a household.
-    SINGLE_PLACES = {'role': GroupIndividual.Role.HEAD, 'recipient_type': GroupIndividual.RecipientType.PRIMARY}
 
     def __init__(self, user, validation_class=GroupIndividualValidation):
         super().__init__(user, validation_class)
@@ -503,15 +498,11 @@ class GroupIndividualService(BaseService, UpdateCheckerLogicServiceMixin):
         """Ends ``membership``, then creates the one of the household ``obj_data`` gives; raises when either is
         refused, within the caller's transaction.
 
-        The new membership keeps the ``MOVED_FIELDS`` that ``obj_data`` leaves out. A place of ``SINGLE_PLACES``
-        that the call does not change stays with the member who holds it in the household joined.
+        The new membership keeps the person and the ``json_ext`` that ``obj_data`` leaves out. The role and the
+        recipient type are those of a household: the new membership has the ones ``obj_data`` gives, or none.
         """
-        moved = {field: copy.deepcopy(getattr(membership, field)) for field in self.MOVED_FIELDS}
-        moved.update({key: value for key, value in obj_data.items() if key != 'id'})
-        members = GroupIndividual.objects.filter(group_id=moved['group_id'], is_deleted=False)
-        for field, place in self.SINGLE_PLACES.items():
-            if moved[field] == getattr(membership, field) == place and members.filter(**{field: place}).exists():
-                moved[field] = None
+        moved = {'individual_id': membership.individual_id, 'json_ext': membership.json_ext, **obj_data}
+        del moved['id']
         raise_if_failed(self.delete({'id': membership.id}))
         result = self.create(moved)
         raise_if_failed(result)

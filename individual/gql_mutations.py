@@ -268,6 +268,12 @@ class UndoDeleteIndividualMutation(BaseHistoryModelDeleteMutationMixin, BaseMuta
         ids = graphene.List(graphene.UUID)
 
 
+def check_new_group_location(user, data):
+    """Refuses a new group whose ``location_id`` is given and is not one of the user's locations."""
+    if 'location_id' in data and not LocationManager().is_allowed(user, [data['location_id']]):
+        raise PermissionDenied(_("unauthorized.location"))
+
+
 class CreateGroupMutation(BaseHistoryModelCreateMutationMixin, BaseMutation):
     _mutation_class = "CreateGroupMutation"
     _mutation_module = "individual"
@@ -279,13 +285,7 @@ class CreateGroupMutation(BaseHistoryModelCreateMutationMixin, BaseMutation):
         if not user.has_perms(
                 IndividualConfig.gql_group_create_perms):
             raise PermissionDenied(_("unauthorized"))
-        if (
-            'location_id' in data and not LocationManager().is_allowed(
-                user,
-                [data['location_id']]
-            )
-        ):
-            raise PermissionDenied(_("unauthorized.location"))
+        check_new_group_location(user, data)
 
     @classmethod
     def _mutate(cls, user, **data):
@@ -558,6 +558,7 @@ class CreateGroupAndMoveIndividualMutation(BaseHistoryModelCreateMutationMixin, 
         required_perms = IndividualConfig.gql_group_create_perms + IndividualConfig.gql_group_update_perms
         if not user.has_perms(required_perms):
             raise PermissionDenied(_("unauthorized"))
+        check_new_group_location(user, data)
 
     @classmethod
     def _mutate(cls, user, **data):
