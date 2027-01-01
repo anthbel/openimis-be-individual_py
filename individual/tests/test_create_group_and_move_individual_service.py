@@ -36,10 +36,8 @@ class CreateGroupAndMoveIndividualServiceTest(TestCase):
         self.assertEqual(self.query_all.filter(date_created__gte=test_start_time).count(), 1)
         query = self.query_all.filter(uuid=uuid)
         self.assertEqual(query.count(), 1)
-        group_individual_id = self.payload.get("group_individual_id")
-        self.assertTrue(query.filter(groupindividuals__id=group_individual_id).exists())
-        empty_group_query = self.query_all.filter(id=self.group.id)
-        self.assertFalse(empty_group_query.filter(groupindividuals__id=group_individual_id).exists())
+        membership = GroupIndividual.objects.get(individual=self.individual, is_deleted=False)
+        self.assertEqual((membership.group_id, membership.role), (query.get().id, GroupIndividual.Role.HEAD))
 
     @classmethod
     def __create_individual(cls):

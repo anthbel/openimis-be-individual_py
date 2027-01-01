@@ -1,3 +1,4 @@
+import copy
 import logging
 from datetime import datetime as py_datetime
 import json
@@ -6,6 +7,7 @@ import pandas as pd
 from pandas import DataFrame
 from django.core.files.uploadedfile import InMemoryUploadedFile
 from django.core.exceptions import ValidationError
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 
 from core.custom_filters import CustomFilterWizardStorage
@@ -61,6 +63,13 @@ def refuse_masked_values_sent_back(service, masking_model, obj_data):
     return None
 
 
+def raise_if_failed(result):
+    """Raises the error of a failed service result, so that the caller's transaction rolls back."""
+    error = ServiceError.from_dict(result)
+    if error:
+        error.reraise()
+
+
 class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheckerLogicServiceMixin):
     @register_service_signal('individual_service.create')
     def create(self, obj_data):
@@ -96,9 +105,7 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
                 self._refuse_leaving_a_household_without_its_head(membership)
             service = GroupIndividualService(self.user)
             for membership in memberships:
-                error = ServiceError.from_dict(service.delete({"id": str(membership.id)}))
-                if error:
-                    error.reraise()
+                raise_if_failed(service.delete({"id": str(membership.id)}))
             return super().delete_instance(obj_)
 
     def _refuse_leaving_a_household_without_its_head(self, membership):
@@ -247,7 +254,7 @@ class GroupService(
                             'recipient_type': data.get("recipient_type")
                         }
                         service = GroupIndividualService(self.user)
-                        self._check_membership(service.create(obj_data))
+                        raise_if_failed(service.create(obj_data))
                     self._store_version(group_id)
                     return output_result_success(dict_representation=model_representation(
                         Group.objects.get(id=group_id)))
@@ -300,13 +307,13 @@ class GroupService(
         changed = False
         for individual_id, membership in live.items():
             if individual_id not in listed:
-                self._check_membership(service.delete({'id': membership.id}))
+                raise_if_failed(service.delete({'id': membership.id}))
                 changed = True
         for data in self._in_assembly_order(individuals_data):
             individual_id = str(data['individual_id'])
             if individual_id in present:
                 continue
-            self._check_membership(service.create({
+            raise_if_failed(service.create({
                 'group_id': group_id,
                 'individual_id': individual_id,
                 'role': data.get('role'),
@@ -315,13 +322,6 @@ class GroupService(
             present.add(individual_id)
             changed = True
         return changed
-
-    @staticmethod
-    def _check_membership(result):
-        """Raises the error of a failed membership result, so the call's writes roll back."""
-        membership_error = ServiceError.from_dict(result)
-        if membership_error:
-            membership_error.reraise()
 
     def _store_version(self, group_id):
         """Saves the group as stored after its membership writes, under a new version and history record."""
@@ -424,22 +424,20 @@ class CreateGroupAndMoveIndividualService(CreateCheckerLogicServiceMixin):
     def create(self, obj_data):
         try:
             with transaction.atomic():
-                self.validation_class.validate_create_group_and_move_individual(self.user, **obj_data)
-                group_individual_id = obj_data.pop('group_individual_id')
-                group = GroupService(self.user).create(obj_data)
-                # return group if it has errors
-                if not group['data']:
-                    return group
-                group_individual = GroupIndividual.objects.filter(id=group_individual_id).first()
-                group_id = group['data']['id']
-                service = GroupIndividualService(self.user)
-                service.update({
-                    'group_id': group_id, "id": group_individual_id, "role": group_individual.role
-                })
-                group_and_individuals_message = {**group, 'detail': group_individual_id}
-                return group_and_individuals_message
+                self.validation_class.validate_create(self.user, **obj_data)
+                group_data = {key: value for key, value in obj_data.items() if key != 'group_individual_id'}
+                group_individual_id = obj_data['group_individual_id']
+                group = GroupService(self.user).create(group_data)
+                raise_if_failed(group)
+                raise_if_failed(GroupIndividualService(self.user).update(
+                    {'id': group_individual_id, 'group_id': group['data']['id']}))
+                return {**group, 'detail': group_individual_id}
         except Exception as exc:
             return output_exception(model_name=self.OBJECT_TYPE.__name__, method="create", exception=exc)
+
+    def _adjust_create_task_data(self, entity, obj_data):
+        """The task's data is stored as JSON: the ids of ``individuals_data`` are written as text."""
+        return super()._adjust_create_task_data(entity, json.loads(json.dumps(obj_data, cls=DjangoJSONEncoder)))
 
     def _business_data_serializer(self, data):
         def serialize(key, value):
@@ -456,6 +454,10 @@ class CreateGroupAndMoveIndividualService(CreateCheckerLogicServiceMixin):
 
 class GroupIndividualService(BaseService, UpdateCheckerLogicServiceMixin):
     OBJECT_TYPE = GroupIndividual
+    # What a membership passes on to the one that replaces it when the person moves to another household.
+    MOVED_FIELDS = ('individual_id', 'role', 'recipient_type', 'json_ext')
+    # The places one member at most holds in a household.
+    SINGLE_PLACES = {'role': GroupIndividual.Role.HEAD, 'recipient_type': GroupIndividual.RecipientType.PRIMARY}
 
     def __init__(self, user, validation_class=GroupIndividualValidation):
         super().__init__(user, validation_class)
@@ -468,33 +470,52 @@ class GroupIndividualService(BaseService, UpdateCheckerLogicServiceMixin):
         refused = refuse_masked_values_sent_back(self, "GroupIndividual", obj_data)
         if refused:
             return refused
+        if not obj_data.get('group_id'):
+            stored = GroupIndividual.objects.filter(id=obj_data.get('id'), is_deleted=False)
+            obj_data = {**obj_data, 'group_id': stored.values_list('group_id', flat=True).first()}
         return super().create_update_task(obj_data)
 
     @check_authentication
     @register_service_signal('groupindividual_service.update')
     def update(self, obj_data):
+        """Updates the membership, or moves the person when ``group_id`` is another household than its own; left
+        out or null, the household is kept. The call is written whole or not at all. The membership is locked, so
+        that two moves of a person at once do not both create one."""
         try:
             with transaction.atomic():
                 refused = refuse_masked_values_sent_back(self, "GroupIndividual", obj_data)
                 if refused:
                     return refused
                 group_individual_id = obj_data.get('id')
-                incoming_group_id = obj_data.get('group_id')
-                group_individual = GroupIndividual.objects.filter(id=group_individual_id, is_deleted=False).first()
+                group_individual = GroupIndividual.objects.select_for_update().filter(
+                    id=group_individual_id, is_deleted=False).first()
                 if not group_individual:
                     raise ValueError(f"no GroupIndividual found with this id {group_individual_id}")
 
-                if str(group_individual.group.id) == str(incoming_group_id):
+                obj_data = {**obj_data, 'group_id': obj_data.get('group_id') or group_individual.group_id}
+                if str(group_individual.group_id) == str(obj_data['group_id']):
                     return super().update(obj_data)
-
-                obj_data.pop('id', None)
-                obj_data.pop('recipient_type', None)
-                obj_data.pop('role', None)
-                result = self.create(obj_data)
-                self.delete({'id': group_individual_id})
-                return result
+                return self._move(group_individual, obj_data)
         except Exception as exc:
             return output_exception(model_name=self.OBJECT_TYPE.__name__, method="update", exception=exc)
+
+    def _move(self, membership, obj_data):
+        """Ends ``membership``, then creates the one of the household ``obj_data`` gives; raises when either is
+        refused, within the caller's transaction.
+
+        The new membership keeps the ``MOVED_FIELDS`` that ``obj_data`` leaves out. A place of ``SINGLE_PLACES``
+        that the call does not change stays with the member who holds it in the household joined.
+        """
+        moved = {field: copy.deepcopy(getattr(membership, field)) for field in self.MOVED_FIELDS}
+        moved.update({key: value for key, value in obj_data.items() if key != 'id'})
+        members = GroupIndividual.objects.filter(group_id=moved['group_id'], is_deleted=False)
+        for field, place in self.SINGLE_PLACES.items():
+            if moved[field] == getattr(membership, field) == place and members.filter(**{field: place}).exists():
+                moved[field] = None
+        raise_if_failed(self.delete({'id': membership.id}))
+        result = self.create(moved)
+        raise_if_failed(result)
+        return result
 
     @register_service_signal('groupindividual_service.delete')
     def delete(self, obj_data):

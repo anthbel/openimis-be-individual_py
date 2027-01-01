@@ -441,7 +441,8 @@ class UpdateGroupIndividualMutation(BaseHistoryModelUpdateMutationMixin, BaseMut
                 IndividualConfig.gql_group_update_perms):
             raise PermissionDenied(_("unauthorized"))
 
-        group_location_id = Group.objects.get(id=data['group_id']).location_id
+        group_id = data.get('group_id') or GroupIndividual.objects.get(id=data['id']).group_id
+        group_location_id = Group.objects.get(id=group_id).location_id
         individual_location_id = Individual.objects.get(id=data['individual_id']).location_id
         location_to_check = []
         if individual_location_id:

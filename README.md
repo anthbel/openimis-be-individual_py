@@ -30,6 +30,7 @@ It is dedicated to be deployed as a module of [openimis-be_py](https://github.co
 * editIndividualInGroup
 * removeIndividualFromGroup
 * createGroupIndividuals
+* createGroupAndMoveIndividual
 
 ## Services
 - Individual
@@ -50,6 +51,11 @@ It is dedicated to be deployed as a module of [openimis-be_py](https://github.co
   - create
   - update
   - delete
+- CreateGroupAndMoveIndividualService
+  - create
+
+`GroupIndividualService.update` (`editIndividualInGroup`) given the `group_id` of another household moves the person: the membership is ended and a new one is created in that household. Given no `group_id`, or null, it changes the membership in its household. A move is written whole or not at all: when either step is refused or fails, a receiver of the `groupindividual_service` signals included, nothing changes and the answer is the error. The new membership keeps the person, `role`, `recipient_type` and `json_ext` of the former one, except what the call gives. The head and the primary recipient of the household joined stay in place: a person who was head or primary recipient joins without that place when a member holds it, unless the call changes the person's `role` to `HEAD` or `recipient_type` to `PRIMARY`, which replaces the holder. In the household left, no one is appointed head or primary recipient in the person's place.
+`CreateGroupAndMoveIndividualService.create` (`createGroupAndMoveIndividual`) creates a household and moves the person to it by the same rule, or creates nothing. It refuses a membership that has ended or that the user may not see. With `check_group_individual_update` or `check_group_create` on, the same check is made and an approval task is opened; the household is created when the task is completed, and a move refused then leaves the task `FAILED` with the reason.
 
 Saving a group that has a location gives that location to its live members (memberships not deleted); a former member keeps their own.
 

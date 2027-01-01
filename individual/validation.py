@@ -4,6 +4,7 @@ from django.db.models import Q
 from django.contrib.contenttypes.models import ContentType
 
 from individual.models import Individual, IndividualDataSource, GroupIndividual, Group
+from core.models import target_queryset
 from core.validation import BaseModelValidation, ObjectExistsValidationMixin
 from tasks_management.models import Task
 
@@ -36,16 +37,13 @@ class GroupValidation(BaseModelValidation):
 
 class CrateGroupAndMoveIndividualValidation:
     @classmethod
-    def validate_create_group_and_move_individual(cls, user, **data):
-        GroupValidation().validate_create(user, **data)
-        errors = []
-        group_individual_id = data.get('group_individual_id')
-        group_individual = GroupIndividual.objects.filter(id=group_individual_id).first()
-
-        if not group_individual:
-            errors += [_("individual.validation.validate_create_group_and_individual.group_individual_does_not_exist")]
-
-        return errors
+    def validate_create(cls, user, **data):
+        """Refuses a membership that has ended or that ``user`` may not read."""
+        GroupValidation.validate_create(user, **data)
+        memberships = target_queryset(GroupIndividual, user)
+        if not memberships.filter(id=data.get('group_individual_id'), is_deleted=False).exists():
+            raise ValidationError(
+                _("individual.validation.validate_create_group_and_individual.group_individual_does_not_exist"))
 
 
 class GroupIndividualValidation(BaseModelValidation):
