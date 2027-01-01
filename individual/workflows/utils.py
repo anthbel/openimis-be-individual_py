@@ -6,10 +6,11 @@ import logging
 from abc import ABCMeta, abstractmethod
 from typing import Iterable
 
-from django.db import ProgrammingError, connection
+from django.db import connection
 
 from core.models import User
 from individual.apps import IndividualConfig
+from individual.import_pipeline import failure_reason
 from individual.models import IndividualDataSource
 from individual.services import IndividualImportService
 from individual.upload_columns import is_registered_column, removed_columns
@@ -119,12 +120,9 @@ class SqlProcedurePythonWorkflow(BasePythonWorkflowExecutor):
     def execute(self, sql: str, params: Iterable):
         try:
             self._execute_sql_logic(sql, params)
-        except ProgrammingError as e:
-            # The exception on procedure execution is handled by the procedure itself.
-            logger.log(logging.WARNING, F'Error during individuals upload workflow, details:\n{str(e)}')
-            return
         except Exception as e:
-            raise PythonWorkflowHandlerException(str(e))
+            logger.error('Error during individuals upload workflow', exc_info=e)
+            raise PythonWorkflowHandlerException(failure_reason(e)) from e
 
     def _execute_sql_logic(self, sql_func: str, params: Iterable):
         with connection.cursor() as cursor:
@@ -170,15 +168,9 @@ class MakerCheckerPythonWorkflowExecutor(SqlProcedurePythonWorkflow, metaclass=A
             else:
                 # All records are fine, execute SQL logic
                 self._execute_sql_logic(sql)
-        except ProgrammingError as e:
-            # import traceback
-            # The exception on procedure execution is handled by the procedure itself.
-            logger.log(logging.ERROR, F'Error during individuals upload workflow, details:\n{str(e)}')
-            return
         except Exception as e:
-            # import traceback
-            logger.log(logging.ERROR, F'Unexpected during individuals upload workflow, details:\n{str(e)}')
-            raise PythonWorkflowHandlerException(str(e))
+            logger.error('Error during individuals upload workflow', exc_info=e)
+            raise PythonWorkflowHandlerException(failure_reason(e)) from e
 
 
 class DataUploadWorkflow(MakerCheckerPythonWorkflowExecutor):

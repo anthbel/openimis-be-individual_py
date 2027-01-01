@@ -39,9 +39,10 @@ from concurrent.futures import ProcessPoolExecutor
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
-from django.db import connections, transaction
+from django.db import DatabaseError, connections, transaction
 from django.db.models import Count, Exists, OuterRef
 from django.db.models.fields.json import KeyTextTransform
+from django.utils.translation import gettext_lazy as _
 
 from core.models import User
 from workflow.exceptions import PythonWorkflowHandlerException
@@ -143,11 +144,19 @@ def _set_status(upload_id, status, error=None):
 # The key of an upload's error that holds the reason its group step was refused.
 GROUP_STEP_ERROR = "group_step"
 
+CHANGED_MEANWHILE = _("The same persons or households were being changed at the same time.")
+NOT_SAVED = _("The data could not be saved.")
+# The SQLSTATE of a statement stopped by another transaction: serialization failure, deadlock, lock not available.
+_CONCURRENT_CHANGE = ("40001", "40P01", "55P03")
+
 
 def failure_reason(exc):
-    """The message of a failure as the upload's error shows it."""
+    """The message of a failure as the upload's error shows it; a database error is described, not quoted."""
     if isinstance(exc, ValidationError):
         return "; ".join(exc.messages)
+    if isinstance(exc, DatabaseError):
+        sqlstate = getattr(exc.__cause__, "sqlstate", None) or getattr(exc.__cause__, "pgcode", None)
+        return str(CHANGED_MEANWHILE if sqlstate in _CONCURRENT_CHANGE else NOT_SAVED)
     return str(exc)
 
 
@@ -387,7 +396,7 @@ def run_validation(upload_id, user_id, in_worker=False):
             raise
         # The workflow handler keeps the message of this exception only; any
         # other is saved as "Error while executing workflow" over the reason.
-        raise PythonWorkflowHandlerException(str(exc)) from exc
+        raise PythonWorkflowHandlerException(failure_reason(exc)) from exc
 
 
 def _stage_all(upload_id, user_id, chunks):
@@ -659,15 +668,19 @@ def import_chunk_done(upload_id, user_id):
 def finish_import(upload_id, user_id):
     """After the last import chunk: final status, reporting copy, then the group step."""
     from individual.models import IndividualDataUploadRecords
-    from individual.signals.on_validation_import_valid_items import IndividualItemsImportTaskCompletionEvent
+    from individual.signals.on_validation_import_valid_items import (
+        IndividualItemsImportTaskCompletionEvent, written_whole,
+    )
 
     _finish_import(upload_id)
     _synchronize_reporting(upload_id, user_id)
     record = IndividualDataUploadRecords.objects.filter(data_upload_id=upload_id, is_deleted=False).first()
     if record is not None:
-        IndividualItemsImportTaskCompletionEvent(
-            valid_items_workflow(record), record, upload_id, User.objects.get(id=user_id)
-        ).run_group_step()
+        user = User.objects.get(id=user_id)
+        with written_whole(upload_id, user):
+            IndividualItemsImportTaskCompletionEvent(
+                valid_items_workflow(record), record, upload_id, user
+            ).run_group_step()
 
 
 def _synchronize_reporting(upload_id, user_id):
@@ -678,6 +691,11 @@ def _synchronize_reporting(upload_id, user_id):
     except Exception as exc:
         # Reporting is a copy; an unreachable index must not fail an import that succeeded.
         logger.warning("Reporting synchronisation failed for upload %s", upload_id, exc_info=exc)
+
+
+def synchronize_reporting_on_commit(upload_id, user_id):
+    """Copies the upload's individuals to the reporting index once they are committed."""
+    transaction.on_commit(lambda: _synchronize_reporting(upload_id, user_id))
 
 
 def _finish_import(upload_id):
@@ -741,5 +759,5 @@ def process_pipeline_valid_individuals_workflow(user_uuid, upload_uuid, accepted
             # The approval event skips its group step: finish_import runs it.
             return {"deferred": True, "chunks": chunks}
     imported = run_import(upload_uuid, user_uuid, accepted)
-    _synchronize_reporting(upload_uuid, user_uuid)
+    synchronize_reporting_on_commit(upload_uuid, user_uuid)
     return {"imported": imported}

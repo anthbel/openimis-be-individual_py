@@ -183,6 +183,15 @@ uploads (`total` is null while the file is still being read). The approval
 mutation completing only means the import is queued: the upload status says when
 it is done. The upload history dialog polls while an upload is running.
 
+An upload's individuals and groups are written in one transaction. When a receiver of the
+`group_service.precheck_upload` signal refuses the upload, or an error stops it, none of them is written: the
+status is `FAIL`, `error` holds the reason, and the approval task is `FAILED` with the same reason under
+`completion_error` of its `json_ext`. The signal is sent before the first individual is written, with the groups
+the file names. Three cases write in more than one transaction: a partial approval writes each vote on its own, a
+group task writes the groups once it is approved, after the individuals, and an import queued to celery writes its
+individuals chunk by chunk, then all its groups together.
+The reporting index receives the individuals once they are committed.
+
 ## Upload visibility
 
 An upload has no location of its own. It is visible to its uploader, to whoever

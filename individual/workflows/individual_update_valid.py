@@ -1,42 +1,23 @@
 import logging
 
-from core.models import User
+from individual.import_pipeline import synchronize_reporting_on_commit
 from individual.workflows.utils import SqlProcedurePythonWorkflow
-from individual.services import IndividualImportService
 
 logger = logging.getLogger(__name__)
 
 
 def process_update_valid_individuals_workflow(user_uuid, upload_uuid, accepted=None):
-    user = User.objects.get(id=user_uuid)
     service = SqlProcedurePythonWorkflow(upload_uuid, user_uuid, accepted)
     service.validate_dataframe_headers(True)
     if isinstance(accepted, list):
         service.execute(upload_sql_partial, [upload_uuid, user_uuid, accepted])
     else:
         service.execute(upload_sql, [upload_uuid, user_uuid])
-    IndividualImportService(user).synchronize_data_for_reporting(upload_uuid)
+    synchronize_reporting_on_commit(upload_uuid, user_uuid)
 
 
 upload_sql = """
 -- Setup
-CREATE OR REPLACE FUNCTION filter_jsonb(data jsonb, schema jsonb)
-RETURNS jsonb AS $$
-DECLARE
-  key text;
-  value text;
-  result jsonb := '{}';
-BEGIN
-  FOR key, value IN SELECT * FROM jsonb_each_text(data)
-  LOOP
-    IF schema ? key THEN
-      result := result || jsonb_build_object(key, value);
-    END IF;
-  END LOOP;
-  RETURN result;
-END;
-$$ LANGUAGE plpgsql;
-
 DO $$ BEGIN
             CREATE TYPE failing_entry_individual_upload AS (
             uuids TEXT[],
@@ -79,8 +60,7 @@ BEGIN
        update individual_individualdatasourceupload set status='FAIL' where "UUID" = current_upload_id;
     -- If no invalid entries, then proceed with the data manipulation
     ELSE
-        begin
-            -- Update individual_individual
+          -- Update individual_individual
           with updated_individuals as ( UPDATE individual_individual
             SET first_name = COALESCE(ids."Json_ext"->>'first_name', first_name),
                 last_name = COALESCE(ids."Json_ext"->>'last_name', last_name),
@@ -128,18 +108,6 @@ BEGIN
                 END,
                 error = '{}'
             WHERE "UUID" = current_upload_id;
-            EXCEPTION
-              WHEN OTHERS then
-
-              update individual_individualdatasourceupload set status='FAIL' where "UUID" = current_upload_id;
-                  UPDATE individual_individualdatasourceupload
-                  SET error = coalesce(error, '{}'::jsonb) || jsonb_build_object('errors', jsonb_build_object(
-                                      'error', SQLERRM,
-                                      'timestamp', NOW()::text,
-                                      'upload_id', current_upload_id::text
-                                  ))
-                  WHERE "UUID" = current_upload_id;
-                END;
         END IF;
         end $$
         """
@@ -154,23 +122,6 @@ DO $$ BEGIN
         EXCEPTION
             WHEN duplicate_object THEN null;
         END $$;
-CREATE OR REPLACE FUNCTION filter_jsonb(data jsonb, schema jsonb)
-RETURNS jsonb AS $$
-DECLARE
-  key text;
-  value text;
-  result jsonb := '{}';
-BEGIN
-  FOR key, value IN SELECT * FROM jsonb_each_text(data)
-  LOOP
-    IF schema ? key THEN
-      result := result || jsonb_build_object(key, value);
-    END IF;
-  END LOOP;
-  RETURN result;
-END;
-$$ LANGUAGE plpgsql;
-
 DO $$
 DECLARE
     current_upload_id UUID := %s::UUID;
@@ -202,7 +153,6 @@ BEGIN
 
        UPDATE individual_individualdatasourceupload SET status='FAIL' WHERE "UUID" = current_upload_id;
     ELSE
-      BEGIN
           WITH updated_individuals AS (
             UPDATE individual_individual
             SET first_name = COALESCE(ids."Json_ext"->>'first_name', first_name),
@@ -232,18 +182,6 @@ BEGIN
             AND individual_individualdatasource."UUID" = u.individualdatasource_id
             AND (individual_individualdatasource."UUID" = ANY(accepted))
             AND validations ->> 'validation_errors' = '[]';
-
-          EXCEPTION
-            WHEN OTHERS THEN
-              UPDATE individual_individualdatasourceupload SET status = 'FAIL' WHERE "UUID" = current_upload_id;
-              UPDATE individual_individualdatasourceupload
-              SET error = coalesce(error, '{}'::jsonb) || jsonb_build_object('errors', jsonb_build_object(
-                              'error', SQLERRM,
-                              'timestamp', NOW()::text,
-                              'upload_id', current_upload_id::text
-                          ))
-              WHERE "UUID" = current_upload_id;
-      END;
     END IF;
 
 END $$

@@ -1,14 +1,12 @@
 import logging
 
-from core.models import User
+from individual.import_pipeline import synchronize_reporting_on_commit
 from individual.workflows.utils import SqlProcedurePythonWorkflow, remove_staged_columns_from_persons
-from individual.services import IndividualImportService
 
 logger = logging.getLogger(__name__)
 
 
 def process_import_valid_individuals_workflow(user_uuid, upload_uuid, accepted=None):
-    user = User.objects.get(id=user_uuid)
     service = SqlProcedurePythonWorkflow(upload_uuid, user_uuid, accepted)
     service.validate_dataframe_headers()
     if isinstance(accepted, list):
@@ -16,7 +14,7 @@ def process_import_valid_individuals_workflow(user_uuid, upload_uuid, accepted=N
     else:
         service.execute(upload_sql, [upload_uuid, user_uuid])
     remove_staged_columns_from_persons(upload_uuid)
-    IndividualImportService(user).synchronize_data_for_reporting(upload_uuid)
+    synchronize_reporting_on_commit(upload_uuid, user_uuid)
 
 
 upload_sql = """
@@ -126,13 +124,6 @@ BEGIN
                 END
             WHERE "UUID" = current_upload_id;
     END IF;
-EXCEPTION WHEN OTHERS THEN
-    UPDATE individual_individualdatasourceupload SET status = 'FAIL', error = jsonb_build_object(
-        'error', SQLERRM,
-        'timestamp', NOW()::text,
-        'upload_id', current_upload_id::text
-    )
-    WHERE "UUID" = current_upload_id;
 END $$;
 """
 
@@ -220,12 +211,5 @@ BEGIN
           AND validations ->> 'validation_errors' = '[]'
           AND (accepted IS NULL OR individual_individualdatasource."UUID" = ANY(accepted));
     END IF;
-EXCEPTION WHEN OTHERS THEN
-    UPDATE individual_individualdatasourceupload SET status = 'FAIL', error = jsonb_build_object(
-        'error', SQLERRM,
-        'timestamp', NOW()::text,
-        'upload_id', current_upload_id::text
-    )
-    WHERE "UUID" = current_upload_id;
 END $$;
 """

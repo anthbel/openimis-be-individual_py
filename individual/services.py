@@ -331,10 +331,14 @@ class GroupService(
 
     @register_service_signal('group_service.precheck_upload')
     def precheck_upload(self, data_sources):
-        """Sent with the pending ``GroupDataSource`` rows of an upload before its group step processes any.
+        """Sent with the ``GroupDataSource`` rows of an upload before its individuals are written, and again with
+        the pending ones before its group step processes any.
 
-        A receiver bound before this signal refuses the upload by raising: the group step then
-        processes none of the rows, and the exception's message is the reason the upload fails.
+        The first time, the rows are unsaved: one per group code of the upload, with the members of the group and
+        the individuals the upload updates, not those it creates. An upload without a group code sends nothing.
+        A receiver bound before this signal refuses the upload by raising: no individual and no group is written,
+        and the exception's message is the reason the upload fails. What a receiver locks the first time stays
+        locked until the groups are written, except for an import queued to celery.
         """
         return data_sources
 
