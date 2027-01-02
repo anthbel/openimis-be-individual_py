@@ -170,6 +170,10 @@ msgstr "Individual %(id)s is not deleted."
 msgid "individual.validation.validate_create_group_and_individual.group_individual_does_not_exist"
 msgstr "GroupIndividual does not exist."
 
+#: individual/validation.py:80
+msgid "individual.validation.already_member"
+msgstr "This person is already a member of this household."
+
 #: individual/validation.py:100
 msgid "individual.validation.validate_group_task_pending"
 msgstr "There is one task pending for the group %(group_id)s."
