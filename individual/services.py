@@ -335,10 +335,12 @@ class GroupService(
         the pending ones before its group step processes any.
 
         The first time, the rows are unsaved: one per group code of the upload, with the members of the group and
-        the individuals the upload updates, not those it creates. An upload without a group code sends nothing.
+        the individuals the upload updates, not those it creates, then one whose ``code`` is None with the
+        individuals updated by rows without a group code. An individual that a row updates has ``updated`` set. An
+        import without a group code sends nothing.
         A receiver bound before this signal refuses the upload by raising: no individual and no group is written,
         and the exception's message is the reason the upload fails. What a receiver locks the first time stays
-        locked until the groups are written, except for an import queued to celery.
+        locked until the groups are written; an import queued to celery asks again in its task.
         """
         return data_sources
 
