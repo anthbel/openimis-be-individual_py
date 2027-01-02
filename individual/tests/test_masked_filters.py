@@ -211,18 +211,26 @@ class MaskedFiltersTest(RegisteredFieldsTestMixin, openIMISGraphQLTestCase):
 
         GroupDataSource(upload=self.upload, group=self.group, json_ext={
             "code": "MK-F1", "individuals_data": [{"role": "HEAD"}, {"role": "SON"}]}).save(user=self.unmasked)
-        self.assertTrue(reads_masked_field(GroupDataSource, "json_ext__individuals_data__0__role"))
         self.assertTrue(reads_masked_field(GroupDataSource, "json_ext__individuals_data__1"))
-        self.assertFalse(reads_masked_field(GroupDataSource, "json_ext__individuals_data__0__sex"))
+        for position in ("0", "-1", "+1", "-0", "007", "1_0", " 1", "0" * 5000):
+            with self.subTest(position=position[:8]):
+                self.assertTrue(reads_masked_field(GroupDataSource, f"json_ext__individuals_data__{position}__role"))
+                self.assertFalse(reads_masked_field(GroupDataSource, f"json_ext__individuals_data__{position}__sex"))
+        for key in ("1a", "-a", "1-0", "--1"):
+            with self.subTest(key=key):
+                self.assertFalse(reads_masked_field(GroupDataSource, f"json_ext__individuals_data__{key}__role"))
         table = "individual_groupdatasource"
-        query = ('{ groupDataSource(upload_Id: "%(upload)s", orderBy: ["jsonExt__individualsData__0__role"]) '
-                 '{ edges { node { id } } } }')
-        orders = self.order_sql(self.viewer, query, table)
-        self.assertTrue(orders)
-        for order in orders:
-            self.assertNotIn("individuals_data", order)
-            self.assertIn(f'"{table}"."UUID" ASC', order)
-        self.assertTrue(any("individuals_data" in order for order in self.order_sql(self.unmasked, query, table)))
+        for position in ("0", "-1", "+1", "-0"):
+            query = ('{ groupDataSource(upload_Id: "%(upload)s", orderBy: ["jsonExt__individualsData__POSITION__role"])'
+                     ' { edges { node { id } } } }').replace("POSITION", position)
+            with self.subTest(ordered=position):
+                orders = self.order_sql(self.viewer, query, table)
+                self.assertTrue(orders)
+                for order in orders:
+                    self.assertNotIn("individuals_data", order)
+                    self.assertIn(f'"{table}"."UUID" ASC', order)
+                self.assertTrue(
+                    any("individuals_data" in order for order in self.order_sql(self.unmasked, query, table)))
 
     def test_a_data_source_ordering_crossing_a_json_field_no_mask_describes_is_left_out(self):
         table = "individual_individualdatasource"

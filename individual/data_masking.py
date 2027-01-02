@@ -2,6 +2,7 @@ import copy
 import datetime
 import logging
 import math
+import re
 from decimal import Decimal
 
 from django.core.exceptions import FieldDoesNotExist, PermissionDenied, ValidationError
@@ -23,6 +24,8 @@ _ABSENT = object()
 NAME_COLUMNS = ("first_name", "last_name")
 GROUP_NAME_KEYS = ("head", "members", "primary_recipient", "secondary_recipient")
 JSON_PREFIX = "json_ext."
+# A name of a JSON path that the database reads as a position in a list: 0, -1, +1, 007, 1_0.
+LIST_POSITION = re.compile(r"\s*[+-]?\d+(_\d+)*\s*")
 MEMBERSHIP_COLUMNS = ("role", "recipient_type")
 # json_ext keys holding a copy of a column: the location name and code of an upload row, which the upload
 # workflows write into the unit's json_ext, and the location string a person update writes.
@@ -326,10 +329,10 @@ def masking_resolver(masking_model):
 
 def _json_path(parts):
     """The json_ext path the lookup parts after ``json_ext`` read; a trailing lookup name (icontains, lt, ...)
-    is not a key, and a numeric part indexes a list, as a mask path reaches each item of a list."""
+    is not a key, nor is a position in a list: a mask path reaches each item of a list."""
     if parts and (JSONField.get_lookups().get(parts[-1]) or KeyTransform.get_lookups().get(parts[-1])):
         parts = parts[:-1]
-    return ".".join(part for part in parts if not part.isdigit())
+    return ".".join(part for part in parts if not LIST_POSITION.fullmatch(part))
 
 
 def _reads_relation_path(parts, path):

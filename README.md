@@ -30,6 +30,7 @@ It is dedicated to be deployed as a module of [openimis-be_py](https://github.co
 * editIndividualInGroup
 * removeIndividualFromGroup
 * createGroupIndividuals
+* createGroupAndMoveIndividual
 
 ## Services
 - Individual
@@ -50,6 +51,11 @@ It is dedicated to be deployed as a module of [openimis-be_py](https://github.co
   - create
   - update
   - delete
+- CreateGroupAndMoveIndividualService
+  - create
+
+`GroupIndividualService.update` (`editIndividualInGroup`) given the `group_id` of another household moves the person: the membership is ended and a new one is created in that household. Given no `group_id`, or null, it changes the membership in its household. A move is written whole or not at all: when either step is refused or fails, a receiver of the `groupindividual_service` signals included, nothing changes and the answer is the error. The new membership keeps the person and the `json_ext` of the former one, except what the call gives. It has the `role` and `recipient_type` the call gives, or none: those of the former membership belong to the household left. So the head and the primary recipient of the household joined stay in place, unless the call gives `role` `HEAD` or `recipient_type` `PRIMARY`, which replaces the holder; a person who joins a household without other members, neither given, becomes its head and primary recipient. In the household left, no one is appointed head or primary recipient in the person's place.
+`CreateGroupAndMoveIndividualService.create` (`createGroupAndMoveIndividual`) creates a household and moves the person to it by the same rule, or creates nothing. It refuses a membership that has ended or that the user may not see, and the mutation, as `createGroup`, a `locationId` outside the user's locations. With `check_group_individual_update` or `check_group_create` on, the same checks are made and an approval task is opened; the household is created when the task is completed, and a move refused then leaves the task `FAILED` with the reason.
 
 Saving a group that has a location gives that location to its live members (memberships not deleted); a former member keeps their own.
 
@@ -176,6 +182,17 @@ import of 970,125 individuals 213 s, about 550 MB in the parent process.
 uploads (`total` is null while the file is still being read). The approval
 mutation completing only means the import is queued: the upload status says when
 it is done. The upload history dialog polls while an upload is running.
+
+An upload's individuals and groups are written in one transaction. When a receiver of the
+`group_service.precheck_upload` signal refuses the upload, or an error stops it, none of them is written: the
+status is `FAIL`, `error` holds the reason, and the approval task is `FAILED` with the same reason under
+`completion_error` of its `json_ext`. The signal is sent before the first individual is written, with the groups
+the file names. Three cases write in more than one transaction: a partial approval writes each vote on its own, a
+group task writes the groups once it is approved, after the individuals, and an import queued to celery writes its
+individuals chunk by chunk, then all its groups together. The task of a queued import is `COMPLETED` once its
+chunks are queued, and stays so when a chunk or the groups then fail: only the upload is `FAIL`, with the reason in
+`error`.
+The reporting index receives the individuals once they are committed.
 
 ## Upload visibility
 

@@ -174,6 +174,14 @@ msgstr "GroupIndividual does not exist."
 msgid "individual.validation.validate_group_task_pending"
 msgstr "There is one task pending for the group %(group_id)s."
 
+#: individual/import_pipeline.py:147
+msgid "The same persons or households were being changed at the same time."
+msgstr "The same persons or households were being changed at the same time."
+
+#: individual/import_pipeline.py:148
+msgid "The data could not be saved."
+msgstr "The data could not be saved."
+
 #: individual/views.py:43
 msgid "Invalid file type. Allowed: .csv, .xlsx"
 msgstr "Invalid file type. Allowed: .csv, .xlsx"
