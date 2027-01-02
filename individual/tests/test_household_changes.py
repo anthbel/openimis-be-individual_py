@@ -1,15 +1,18 @@
 """Rights of createGroupAndMoveIndividual, deletion of a household with former members, and one live membership
 per person and household."""
 import json
+import threading
+import time
+import uuid
 from unittest import mock
 
 from django.db import connection
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 
-from core.models import MutationLog
+from core.models import InteractiveUser, MutationLog, User, UserRole
 from core.models.openimis_graphql_test_case import BaseTestContext, openIMISGraphQLTestCase
-from core.test_helpers import create_right_only_user
+from core.test_helpers import create_right_only_user, create_test_interactive_user
 from individual.apps import IndividualConfig
 from individual.models import Group, GroupIndividual, Individual
 from individual.services import GroupIndividualService, GroupService, IndividualService
@@ -208,3 +211,72 @@ class SecondMembershipMutationTest(MutationTestCase):
         self.assertEqual(log.status, MutationLog.ERROR)
         self.assertIn(ALREADY_MEMBER, log.error)
         self.assertEqual(len(self.live(person.id)), 1)
+
+
+class HeadEditAgainstHeadAdditionTest(SimpleTestCase):
+    """The head's membership edited while another person is added as head, on two connections and committed for
+    real. Each save of a membership is held back, so that both calls hold their first lock at once. The rows saved
+    are removed at the end."""
+    databases = {"default"}
+
+    def setUp(self):
+        self.name = f"hc_race_{uuid.uuid4().hex[:8]}"
+        self.addCleanup(self.remove_rows)
+        self.user = create_test_interactive_user(username=self.name, roles=[], custom_props={"is_superuser": True})
+        self.group = Group(code=self.name)
+        self.group.save(user=self.user)
+        head, self.successor = (Individual(first_name=first, last_name="Race", dob="1990-01-01")
+                                for first in ("Head", "Successor"))
+        head.save(user=self.user)
+        self.successor.save(user=self.user)
+        self.membership = GroupIndividual(group=self.group, individual=head, role=Role.HEAD)
+        self.membership.save(user=self.user)
+
+    def remove_rows(self):
+        user = User.objects.filter(username=self.name).first()
+        if user is None:
+            return
+        for rows in (
+            GroupIndividual.history.filter(user_created=user), GroupIndividual.objects.filter(user_created=user),
+            Group.history.filter(user_created=user), Group.objects.filter(user_created=user),
+            Individual.history.filter(user_created=user), Individual.objects.filter(user_created=user),
+            UserRole.objects.filter(user_id=user.i_user_id),
+            User.history.filter(username=user.username), User.objects.filter(id=user.id),
+            InteractiveUser.history.filter(login_name=user.username),
+            InteractiveUser.objects.filter(id=user.i_user_id),
+        ):
+            rows._raw_delete(rows.db)
+
+    def test_both_calls_succeed_and_the_edit_is_kept(self):
+        save = GroupIndividual.save
+
+        def slow_save(membership, *args, **kwargs):
+            time.sleep(1)
+            return save(membership, *args, **kwargs)
+
+        calls = (
+            ("edit", "update", {"id": str(self.membership.id), "group_id": str(self.group.id), "role": Role.SON}),
+            ("addition", "create", {"group_id": str(self.group.id), "individual_id": str(self.successor.id),
+                                    "role": Role.HEAD}),
+        )
+        results, barrier = {}, threading.Barrier(len(calls))
+
+        def run(name, method, obj_data):
+            try:
+                barrier.wait(timeout=30)
+                results[name] = getattr(GroupIndividualService(self.user), method)(obj_data)
+            finally:
+                connection.close()
+
+        with mock.patch.object(GroupIndividual, "save", slow_save):
+            threads = [threading.Thread(target=run, args=call) for call in calls]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+
+        self.assertEqual({name: result["success"] for name, result in results.items()},
+                         {"edit": True, "addition": True}, results)
+        live = GroupIndividual.objects.filter(group=self.group, is_deleted=False)
+        self.assertEqual({membership.individual_id: membership.role for membership in live},
+                         {self.membership.individual_id: Role.SON, self.successor.id: Role.HEAD})
