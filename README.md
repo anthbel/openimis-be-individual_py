@@ -80,6 +80,8 @@ The `group` and `groupHistory` queries and `groupExport` follow it through `Grou
 
 An enrolment (`confirmIndividualEnrollment`, `confirmGroupEnrollment`, through `select_individuals_to_benefit_plan` and `select_groups_to_benefit_plan`) selects only the persons and groups the user may see, as the `individual` and `group` queries scope them by the user's locations; `individualEnrollmentSummary` and `groupEnrollmentSummary` count within the same scope, so the preview matches the enrolment.
 
+A lookup by node id (`node(id)`) needs the right its list query checks: `gql_group_search_perms` for a group, a membership and their history, `gql_individual_search_perms` for every other type of the module.
+
 ## Configuration options (can be changed via core.ModuleConfiguration)
 * gql_individual_search_perms: required rights to call individual GraphQL Query (default: ["159001"])
 * gql_individual_create_perms: required rights to call createIndividual GraphQL Mutation (default: ["159002"])
