@@ -1,4 +1,3 @@
-import copy
 import logging
 import random
 import string
@@ -8,7 +7,7 @@ from typing import List
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils.translation import gettext_lazy as _
 
 from core.models import User
@@ -34,8 +33,57 @@ VOTE_WHILE_WRITTEN = _("The vote was not recorded: an import of the same file, o
 
 
 def _pending_group_sources(upload_id):
-    """The upload's ``GroupDataSource`` rows not yet turned into a group, rejected ones left out."""
-    return GroupDataSource.objects.filter(upload_id=upload_id, group=None, is_deleted=False)
+    """The upload's ``GroupDataSource`` rows not yet turned into a group, rejected ones left out, oldest first."""
+    return GroupDataSource.objects.filter(
+        upload_id=upload_id, group=None, is_deleted=False).order_by('date_created')
+
+
+def _lock_named_groups(data_sources):
+    """[(id, code)] of the live groups the rows name, by id or by code, locked in id order until the caller's
+    transaction ends."""
+    rows = [source.json_ext for source in data_sources]
+    groups = Group.objects.select_for_update().filter(
+        Q(id__in=[row['id'] for row in rows if row.get('id')]) | Q(code__in=[str(row['code']) for row in rows]),
+        is_deleted=False,
+    ).order_by('id').values_list('id', 'code')
+    return [(str(group_id), code) for group_id, code in groups]
+
+
+def _rows_by_group(data_sources, groups):
+    """[(group id, rows)], the rows of one group together. ``groups`` are the live ones: a row joins the one it has
+    the id of, else the first with its code. The id is None for a code that none of them has."""
+    ids = {group_id for group_id, _code in groups}
+    by_code = {code: group_id for group_id, code in reversed(groups)}
+    gathered = {}
+    for source in data_sources:
+        code = str(source.json_ext['code'])
+        group_id = source.json_ext.get('id')
+        if group_id not in ids:
+            group_id = by_code.get(code)
+        gathered.setdefault((group_id, None if group_id else code), []).append(source)
+    return [(group_id, sources) for (group_id, _code), sources in gathered.items()]
+
+
+def _group_data(group_id, sources):
+    """The data that creates or updates the group of the rows ``sources``: the persons they list, each once, and the
+    members the group has now. ``GroupService.update`` removes a member it is not given, and adds nobody twice."""
+    persons = {}
+    for source in sources:
+        for data in source.json_ext['individuals_data']:
+            persons.setdefault(str(data['individual_id']), data)
+    obj_data = {**sources[0].json_ext, 'id': group_id}
+    if any(source.json_ext.get('id') not in (None, group_id) for source in sources):
+        # A row also lists the members of the group it has the id of. That one is deleted: its members stay out.
+        uploaded = IndividualDataSource.objects.filter(
+            upload_id=sources[0].upload_id, individual_id__in=persons).values_list('individual_id', flat=True)
+        persons = {str(individual_id): persons[str(individual_id)] for individual_id in uploaded}
+    if group_id:
+        for individual_id in GroupIndividual.objects.filter(
+                group_id=group_id, is_deleted=False).values_list('individual_id', flat=True):
+            persons.setdefault(str(individual_id), {'individual_id': str(individual_id)})
+    else:
+        del obj_data['id']
+    return {**obj_data, 'individuals_data': list(persons.values())}
 
 
 class GroupStepRefused(ValidationError):
@@ -217,7 +265,7 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
                     **self._individual_data(individual_id, row['role'], row['recipient_info']), 'updated': True}
         groups = {}
         for group_id, code in Group.objects.filter(
-                code__in=[str(code) for code in uploaded]).order_by('pk').values_list('id', 'code'):
+                code__in=[str(code) for code in uploaded]).order_by('is_deleted', 'pk').values_list('id', 'code'):
             groups.setdefault(code, group_id)
         assigned = {}
         for group_id, individual_id in GroupIndividual.objects.filter(
@@ -274,7 +322,8 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
 
     @staticmethod
     def group_data_sources_into_entities(upload_id, user, accepted: List[str] = None, precheck_pending=False):
-        """Creates or updates the group of each pending ``GroupDataSource`` of the upload.
+        """Creates or updates the group of each pending ``GroupDataSource`` of the upload, in one call for all the
+        rows of a group: it adds the persons they list and removes no member. The groups are locked first.
 
         ``group_service.precheck_upload`` is sent first with every row to process, or with every
         pending row of the upload when ``precheck_pending`` is set (a partial approval, whose later
@@ -292,22 +341,18 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
             data_sources = data_sources.filter(id__in=accepted)
 
         service = GroupService(user)
-        _precheck_group_step(service, upload_id, pending if precheck_pending else data_sources)
-        for source in data_sources:
-            # GroupService pops individuals_data from the dict it is given; the row keeps its own.
-            obj_data = copy.deepcopy(source.json_ext)
-            if obj_data.get('id'):
-                result = service.update(obj_data)
-            else:
-                result = service.create(obj_data)
-
-            if not result.get('success'):
-                _report_failed_row(source, result, user)
-                continue
-            group_id = result["data"].get('id')
-            if group_id:
-                source.group_id = group_id
-                source.save(username=user.username)
+        prechecked = pending if precheck_pending else data_sources
+        groups = _lock_named_groups(prechecked)
+        _precheck_group_step(service, upload_id, prechecked)
+        for group_id, sources in _rows_by_group(data_sources, groups):
+            obj_data = _group_data(group_id, sources)
+            result = service.update(obj_data) if group_id else service.create(obj_data)
+            for source in sources:
+                if not result.get('success'):
+                    _report_failed_row(source, result, user)
+                elif result["data"].get('id'):
+                    source.group_id = result["data"]['id']
+                    source.save(username=user.username)
 
     def set_group_aggregation_column(self, group_aggregation_column):
         if group_aggregation_column == 'null' or not group_aggregation_column:
@@ -365,7 +410,7 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
             ids = individual_group['record_ids']
             ids_str = [str(uuid) for uuid in ids]
             group_code = individual_group['value']
-            group = Group.objects.filter(code=group_code).first()
+            group = Group.objects.filter(code=group_code).order_by('is_deleted', 'pk').first()
 
             if group:
                 assigned_individual_ids = list(Individual.objects.filter(
@@ -582,6 +627,8 @@ def on_task_complete_action(business_event, **kwargs):
         return
 
     task_status = task.get('status')
+    if task_status == Task.Status.FAILED and business_event == IndividualConfig.validation_import_group_valid_items:
+        _delete_rows_of_rejected_task(task['id'])
     if task_status != Task.Status.COMPLETED:
         return
 
@@ -671,6 +718,19 @@ def _delete_rejected(row_ids, upload_id, task_source):
     with transaction.atomic():
         _lock_record(upload_id)
         rows.filter(id__in=row_ids, upload_id=upload_id).update(is_deleted=True)
+
+
+def _delete_rows_of_rejected_task(task_id):
+    """Rejects the group rows of a group task rejected as a whole, so that no other task of the upload writes them:
+    those staged since the group task before it. Each group step stages its rows, then creates its task."""
+    task = Task.objects.get(id=task_id)
+    rows = _pending_group_sources(task.entity.data_upload_id).filter(date_created__lte=task.date_created)
+    before = Task.objects.filter(
+        business_event=task.business_event, entity_id=task.entity_id, date_created__lt=task.date_created,
+    ).order_by('-date_created').first()
+    if before:
+        rows = rows.filter(date_created__gt=before.date_created)
+    _delete_rejected(list(rows.values_list('id', flat=True)), task.entity.data_upload_id, task.source)
 
 
 def _complete_task_for_accepted(_task, accept, user):
