@@ -154,6 +154,8 @@ GROUP_STEP_ERROR = "group_step"
 CHANGED_MEANWHILE = _("The same persons or households were being changed at the same time.")
 NOT_SAVED = _("The data could not be saved.")
 NOT_QUEUED = _("The import was not started: the task queue did not answer.")
+NOT_QUEUED_TASK_OPEN = _("The import was not started: the task queue did not answer. Its task is open again: "
+                         "approve it again.")
 # The SQLSTATE of a statement stopped by another transaction: serialization failure, deadlock, lock not available.
 _CONCURRENT_CHANGE = ("40001", "40P01", "55P03")
 
@@ -177,12 +179,14 @@ def failure_error(upload_id, entries):
     return entries
 
 
-def _fail(upload_id, exc):
+def _fail(upload_id, exc, reason=None):
+    """Sets the upload FAIL for ``exc``, with ``reason``, or the message of ``exc``, as its error."""
     logger.error("Individual import pipeline failed for upload %s", upload_id, exc_info=exc)
     _set_status(
         upload_id,
         IndividualDataSourceUpload.Status.FAIL,
-        failure_error(upload_id, {"pipeline": failure_reason(exc), "timestamp": datetime.datetime.now().isoformat()}),
+        failure_error(upload_id, {
+            "pipeline": str(reason or failure_reason(exc)), "timestamp": datetime.datetime.now().isoformat()}),
     )
 
 
@@ -491,6 +495,18 @@ def _unique_fields():
     return [field for field, props in _schema_properties().items() if "uniqueness" in props]
 
 
+def _uploads_to_import():
+    """The uploads whose valid rows can still be imported: they run, wait for a decision, or have an open approval
+    task, as an upload that is FAIL because the task queue did not take its import."""
+    from tasks_management.models import Task
+
+    open_tasks = Task.objects.filter(
+        business_event=IndividualConfig.validation_import_valid_items, is_deleted=False,
+        status__in=(Task.Status.RECEIVED, Task.Status.ACCEPTED)).values_list("entity_id", flat=True)
+    return IndividualDataSourceUpload.objects.filter(
+        Q(status__in=PENDING_STATUSES) | Q(individualdatauploadrecords__id__in=list(open_tasks))).values("id")
+
+
 def find_duplicates(upload_id, policy=None):
     """Rows of the upload duplicating another row, keyed by row id, with their notes."""
     policy = policy or IndividualConfig.individual_import_duplicate_policy or "flag_all"
@@ -538,7 +554,7 @@ def find_duplicates(upload_id, policy=None):
                 is_deleted=False,
                 individual__isnull=True,
                 validations__validation_errors=[],
-                upload__status__in=PENDING_STATUSES,
+                upload__in=_uploads_to_import(),
             )
             .exclude(upload_id=upload_id)
             .annotate(pending_value=KeyTextTransform(field, "json_ext"))
@@ -718,12 +734,14 @@ def _import_not_queued(upload_id, user_id, accepted, exc):
     """The upload is FAIL, and its task open again without the votes that asked for this import, so that the same
     approval can be given again. The import is counted no more."""
     from individual.signals.on_validation_import_valid_items import individuals_task, reopen_task
+    from tasks_management.models import Task
 
     task = individuals_task(upload_id)
     _count(upload_id, "import_total", -1)
-    _fail(upload_id, exc)
     if task is not None:
         reopen_task(task, User.objects.get(id=user_id), accepted)
+    task_open = task is not None and task.status == Task.Status.ACCEPTED
+    _fail(upload_id, exc, NOT_QUEUED_TASK_OPEN if task_open else None)
 
 
 def _synchronize_reporting(upload_id, user_id):

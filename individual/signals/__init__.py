@@ -8,7 +8,9 @@ from individual.services import (
     CreateGroupAndMoveIndividualService,
     GroupService,
 )
-from individual.signals.on_validation_import_valid_items import on_task_complete_import_validated, on_task_resolve
+from individual.signals.on_validation_import_valid_items import (
+    on_task_complete_import_validated, on_task_resolve, refuse_vote_while_written,
+)
 
 from tasks_management.services import on_task_complete_service_handler
 
@@ -40,6 +42,11 @@ def bind_service_signals():
         'task_service.complete_task',
         on_task_complete_import_validated,
         bind_type=ServiceSignalBindType.AFTER
+    )
+    bind_service_signal(
+        'task_service.resolve_task',
+        refuse_vote_while_written,
+        bind_type=ServiceSignalBindType.BEFORE
     )
     bind_service_signal(
         'task_service.resolve_task',

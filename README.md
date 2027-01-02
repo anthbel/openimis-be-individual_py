@@ -204,13 +204,26 @@ The SQL workflows compare the rows written with the rows of the file when the wh
 status as it is.
 
 When the task queue does not answer, the upload is `FAIL` with the reason under `pipeline` of `error`, and nothing was
-written. If an approval asked for the import, its task is open again without that approval or those votes: the same
-approval, given again, runs the import. If the file was being validated, or needs no approval, upload it again.
+written. If an approval asked for the import, its task is open again, and the reason says to approve it again. The votes
+that asked for it are taken back, in `business_status` and in the task's decisions: the vote that accepted those rows;
+else every approval of the whole task; or, in an approval flow, every vote of its last step, whose reviewers are all
+asked again; a row it rejected stays deleted. The votes of earlier steps stay, and so do those of other reviewers on
+rows already written. Until the task is closed, the rows still count as pending for the unique fields of other files. If
+the file was being validated, or needs no approval, upload it again.
 An import that failed after it was queued leaves its task `FAILED`, which takes no further approval: the file is
-uploaded again, without the rows that earlier votes wrote. An import whose worker stopped leaves the upload
-`IN_PROGRESS`. When the whole task was approved, run its celery task again: `celery -A openIMIS call
-individual.import_pipeline.import_rows --args '["<upload id>", "<user id>"]'`. It imports the rows that have no
-individual and groups them; run twice, it creates nobody twice.
+uploaded again, without the rows that earlier votes wrote.
+
+While an import of an upload runs, a vote or an approval on that upload is refused at once, and nothing of it is
+recorded: give it again once the import has ended. Two votes on the same upload at the same moment are treated in the
+same way. An import waits for its turn.
+
+An import whose worker stopped leaves the upload `IN_PROGRESS`. Only in that status, and when the whole task was
+approved, run its celery task again: `celery -A openIMIS call individual.import_pipeline.import_rows --args
+'["<upload id>", "<user id>"]'`. It imports the rows that have no individual and groups them; run twice, it creates no
+individual twice. Do not run it for an upload that is `FAIL`: its file may have been uploaded again since.
+
+Deploy the backend and the workers together: a worker of an earlier version discards the import that the backend
+queues, and the upload stays `IN_PROGRESS`.
 
 The reporting index receives the individuals once they are committed.
 

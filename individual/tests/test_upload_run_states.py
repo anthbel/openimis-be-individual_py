@@ -1,4 +1,5 @@
 """The states of an upload, its approval task and its rows: votes, whole approvals and queued imports that meet."""
+import json
 import uuid
 from contextlib import contextmanager
 from unittest import mock
@@ -6,6 +7,7 @@ from unittest import mock
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 
+from core.test_helpers import create_test_interactive_user
 from individual import import_pipeline
 from individual.apps import IndividualConfig
 from individual.models import Group, GroupIndividual, Individual, IndividualDataSource, IndividualDataSourceUpload
@@ -14,10 +16,11 @@ from individual.tasks import finish_validation_task, import_rows_task, stage_chu
 from individual.tests.test_helpers import create_test_village
 from individual.tests.test_upload_written_whole import REFUSAL, UploadFixtures
 from location.models import Location
-from tasks_management.models import Task, TaskExecutor, TaskFlow, TaskFlowStep, TaskGroup
+from tasks_management.models import Task, TaskDecision, TaskExecutor, TaskFlow, TaskFlowStep, TaskGroup
 from tasks_management.services import TaskService
 
 NOT_QUEUED = "The import was not started: the task queue did not answer."
+APPROVE_AGAIN = f"{NOT_QUEUED} Its task is open again: approve it again."
 SQL = "Python Import Individuals"
 PIPELINE = import_pipeline.PIPELINE_IMPORT_WORKFLOW
 UPDATE = "Python Update Individuals"
@@ -46,25 +49,39 @@ class RunFixtures(UploadFixtures):
             raise self.queue_error
         self.queue.append(arguments)
 
+    @contextmanager
+    def no_queue(self):
+        self.queue_error = ConnectionRefusedError("[Errno 61] Connection refused")
+        yield
+        self.queue_error = None
+
+    def flow(self, *steps):
+        """An approval flow of the imports; ``steps``: the task group and the policy of each."""
+        flow = TaskFlow(code="runs-flow", name="runs-flow", json_ext={"task_sources": ["import_valid_items"]})
+        flow.save(user=self.user)
+        for order, (group, policy) in enumerate(steps, 1):
+            TaskFlowStep(flow=flow, task_group=group, completion_policy=policy, order=order).save(user=self.user)
+
     def opened(self, workflow, *rows):
         """An upload of ``rows`` and its open approval task."""
         upload = self.upload(*rows, workflow=workflow)
         event = "validation_upload_valid_items" if workflow == UPDATE else "validation_import_valid_items"
         return upload, self.task(upload, event)
 
-    def resolve(self, task, verdict):
+    def resolve(self, task, verdict, user=None):
+        user = user or self.user
         with self.captureOnCommitCallbacks(execute=True):
-            return TaskService(self.user).resolve_task(
-                {"id": str(task.id), "business_status": {str(self.user.id): verdict}})
+            return TaskService(user).resolve_task(
+                {"id": str(task.id), "business_status": {str(user.id): verdict}})
 
     def approve_whole(self, task):
         return self.resolve(task, "APPROVED")
 
-    def vote(self, task, **names):
+    def vote(self, task, user=None, **names):
         """``names``: for ACCEPT and REJECT, the first names of the rows."""
         upload_id = task.json_ext["data_upload_id"]
         return self.resolve(task, {verdict: [str(row.id) for row in self.rows(upload_id, first_names)]
-                                   for verdict, first_names in names.items()})
+                                   for verdict, first_names in names.items()}, user)
 
     def rows(self, upload_id, first_names):
         return IndividualDataSource.objects.filter(upload_id=upload_id, json_ext__first_name__in=first_names)
@@ -198,9 +215,7 @@ class RejectedRowsTest(RunFixtures, TestCase):
         self.assertFalse(self.rows(other.id, ["Elsewhere"]).get().is_deleted)
 
     def test_a_row_rejected_in_an_approval_flow_does_not_hold_the_status(self):
-        flow = TaskFlow(code="runs-flow", name="runs-flow", json_ext={"task_sources": ["import_valid_items"]})
-        flow.save(user=self.user)
-        TaskFlowStep(flow=flow, task_group=self.task_group, order=1).save(user=self.user)
+        self.flow((self.task_group, None))
         upload, task = self.opened(PIPELINE, self.row("One"), self.row("Two"))
         self.vote(task, ACCEPT=["One"], REJECT=["Two"])
         self.assert_state(upload, task, Status.SUCCESS, Task.Status.COMPLETED, ["One"])
@@ -417,12 +432,6 @@ class QueuedImportTest(RunFixtures, TestCase):
 class QueueThatDoesNotAnswerTest(QueuedImportTest):
     """The same imports when the task queue refuses the first task: the approval is given back."""
 
-    @contextmanager
-    def no_queue(self):
-        self.queue_error = ConnectionRefusedError("[Errno 61] Connection refused")
-        yield
-        self.queue_error = None
-
     def approve_whole(self, task):
         task.refresh_from_db()
         if task.status == Task.Status.ACCEPTED and not self.queue:
@@ -430,7 +439,7 @@ class QueueThatDoesNotAnswerTest(QueuedImportTest):
             written = self.written(upload)
             with self.no_queue():
                 super().approve_whole(task)
-            self.assert_state(upload, task, Status.FAIL, Task.Status.ACCEPTED, written, NOT_QUEUED)
+            self.assert_state(upload, task, Status.FAIL, Task.Status.ACCEPTED, written, APPROVE_AGAIN)
             self.assertNotIn("APPROVED", task.business_status.values())
         return super().approve_whole(task)
 
@@ -440,7 +449,7 @@ class QueueThatDoesNotAnswerTest(QueuedImportTest):
             written = self.written(upload)
             with self.no_queue():
                 super().vote(task, **names)
-            self.assert_state(upload, task, Status.FAIL, Task.Status.ACCEPTED, written, NOT_QUEUED)
+            self.assert_state(upload, task, Status.FAIL, Task.Status.ACCEPTED, written, APPROVE_AGAIN)
         return super().vote(task, **names)
 
     def test_an_import_refused_or_stopped_after_its_approval_leaves_nobody(self):
@@ -453,9 +462,7 @@ class QueueThatDoesNotAnswerTest(QueuedImportTest):
         self.assert_state(upload, task, Status.FAIL, Task.Status.FAILED, [], REFUSAL)
 
     def test_a_vote_of_an_approval_flow_is_given_again(self):
-        flow = TaskFlow(code="runs-flow", name="runs-flow", json_ext={"task_sources": ["import_valid_items"]})
-        flow.save(user=self.user)
-        TaskFlowStep(flow=flow, task_group=self.task_group, order=1).save(user=self.user)
+        self.flow((self.task_group, None))
         upload, task = self.opened_import()
         self.vote(task, ACCEPT=["One"], REJECT=["Two"])
         self.run_next()
@@ -483,3 +490,132 @@ class QueueThatDoesNotAnswerTest(QueuedImportTest):
             stage_chunk_task.apply(args=(str(upload.id), str(self.user.id), [record], 0))
         upload.refresh_from_db()
         self.assertEqual((upload.status, upload.error["pipeline"]), (Status.FAIL, NOT_QUEUED))
+
+
+class ApprovalGivenBackTest(RunFixtures, TestCase):
+    """What is decided once the task queue did not take the import that an approval asked for."""
+
+    EXECUTOR = "celery"
+
+    def setUp(self):
+        super().setUp()
+        self.other = create_test_interactive_user(username="runs_other")
+        TaskExecutor(task_group=self.task_group, user=self.other).save(user=self.user)
+
+    def decisions(self, task):
+        """{(reviewer, first name of the row, None for the whole task): decision}"""
+        names = {str(row_id): name for row_id, name in IndividualDataSource.objects.filter(
+            upload_id=task.json_ext["data_upload_id"]).values_list("id", "json_ext__first_name")}
+        return {(decision.user.username, names.get(decision.record_id)): decision.decision
+                for decision in TaskDecision.objects.filter(task=task, is_deleted=False)}
+
+    def accepted(self, task, user):
+        """The first names of the rows the task's votes of the reviewer accept."""
+        task.refresh_from_db()
+        return set(IndividualDataSource.objects.filter(
+            id__in=task.business_status[str(user.id)]["ACCEPT"]).values_list("json_ext__first_name", flat=True))
+
+    def assert_given_back(self, upload, task, written=()):
+        self.assert_state(upload, task, Status.FAIL, Task.Status.ACCEPTED, written, APPROVE_AGAIN)
+
+    def test_rows_rejected_the_second_time_in_a_flow_are_not_written(self):
+        self.flow((self.task_group, None))
+        for second in ({"REJECT": ["One", "Two"]}, {"ACCEPT": ["One"], "REJECT": ["Two"]}):
+            with self.subTest(second=second):
+                Individual.objects.filter(last_name="Uploaded").update(last_name="Before")
+                upload, task = self.opened(PIPELINE, self.row("One"), self.row("Two"))
+                with self.no_queue():
+                    self.vote(task, ACCEPT=["One", "Two"])
+                self.assert_given_back(upload, task)
+                self.vote(task, **second)
+                if self.queue:
+                    self.run_next()
+                self.assert_state(upload, task, Status.SUCCESS, Task.Status.COMPLETED, second.get("ACCEPT", []))
+                expected = {(self.user.username, name): "REJECTED" for name in second["REJECT"]}
+                expected.update({(self.user.username, name): "APPROVED" for name in second.get("ACCEPT", [])})
+                self.assertEqual(self.decisions(task), expected)
+
+    def test_a_last_step_that_needs_every_reviewer_asks_them_all_again(self):
+        self.flow((self.task_group, "ALL"))
+        upload, task = self.opened(PIPELINE, self.row("One"), self.row("Two"))
+        self.vote(task, ACCEPT=["One", "Two"])
+        with self.no_queue():
+            self.vote(task, self.other, ACCEPT=["One", "Two"])
+        self.assert_given_back(upload, task)
+        self.vote(task, self.other, ACCEPT=["One", "Two"])
+        self.assertEqual(self.queue, [])
+        self.assert_given_back(upload, task)
+        self.vote(task, ACCEPT=["One"], REJECT=["Two"])
+        self.run_next()
+        self.assert_state(upload, task, Status.SUCCESS, Task.Status.COMPLETED, ["One"])
+
+    def test_the_votes_of_an_earlier_step_stay(self):
+        last = TaskGroup(code="runs-last", completion_policy="ANY", json_ext={})
+        last.save(user=self.user)
+        TaskExecutor(task_group=last, user=self.other).save(user=self.user)
+        self.flow((self.task_group, None), (last, None))
+        upload, task = self.opened(PIPELINE, self.row("One"), self.row("Two"))
+        self.vote(task, ACCEPT=["One"], REJECT=["Two"])
+        with self.no_queue():
+            self.vote(task, self.other, ACCEPT=["One"])
+        self.assert_given_back(upload, task)
+        first = {(self.user.username, "One"): "APPROVED", (self.user.username, "Two"): "REJECTED"}
+        self.assertEqual(self.decisions(task), first)
+        self.assertEqual((self.accepted(task, self.user), self.accepted(task, self.other)), ({"One"}, set()))
+        self.vote(task, self.other, ACCEPT=["One", "Two"])
+        self.run_next()
+        self.assert_state(upload, task, Status.SUCCESS, Task.Status.COMPLETED, ["One"])
+
+    def test_a_refusal_replaces_the_approvals_of_a_group_that_needs_every_reviewer(self):
+        for policy, threshold in (("ALL", None), ("N", 2)):
+            with self.subTest(policy=policy):
+                TaskGroup.objects.filter(id=self.task_group.id).update(completion_policy=policy, threshold=threshold)
+                upload, task = self.opened(PIPELINE, self.row("One"))
+                self.approve_whole(task)
+                with self.no_queue():
+                    self.resolve(task, "APPROVED", self.other)
+                self.assert_given_back(upload, task)
+                self.assertEqual((task.business_status, self.decisions(task)), ({}, {}))
+                self.resolve(task, "FAILED", self.other)
+                task.refresh_from_db()
+                self.assertEqual(task.status, Task.Status.FAILED)
+                self.assertEqual(self.decisions(task), {(self.other.username, None): "FAILED"})
+                self.assertEqual((self.written(upload), self.queue), ({}, []))
+
+    def test_the_vote_of_another_reviewer_on_a_written_row_stays(self):
+        upload, task = self.opened(PIPELINE, self.row("One"), self.row("Two"))
+        self.vote(task, ACCEPT=["One"])
+        self.run_next()
+        with self.no_queue():
+            self.vote(task, self.other, ACCEPT=["One", "Two"])
+        self.assert_given_back(upload, task, ["One"])
+        self.assertEqual(self.decisions(task), {(self.user.username, "One"): "APPROVED"})
+        self.assertEqual((self.accepted(task, self.user), self.accepted(task, self.other)), ({"One"}, set()))
+        self.vote(task, self.other, ACCEPT=["Two"])
+        self.run_next()
+        self.assert_state(upload, task, Status.SUCCESS, Task.Status.ACCEPTED, ["One", "Two"])
+
+    def test_a_vote_taken_back_keeps_its_history(self):
+        _, task = self.opened(PIPELINE, self.row("One"))
+        with self.no_queue():
+            self.vote(task, ACCEPT=["One"])
+        decision = TaskDecision.objects.get(task=task)
+        self.assertEqual((decision.is_deleted, decision.version), (True, 2))
+        self.assertEqual(list(decision.history.order_by("history_date").values_list("decision", "is_deleted")),
+                         [("APPROVED", False), ("APPROVED", True)])
+
+    def test_a_second_file_with_a_unique_value_of_a_file_to_approve_again_is_flagged(self):
+        schema = json.dumps({"properties": {"national_id": {"type": "string", "uniqueness": True}}})
+        with mock.patch.object(IndividualConfig, "individual_schema", schema):
+            first, task = self.opened(PIPELINE, self.row("One", national_id="N-1"))
+            with self.no_queue():
+                self.approve_whole(task)
+            self.assert_given_back(first, task)
+            second = self.upload(self.row("One", national_id="N-1"), workflow=PIPELINE)
+            row, = self.rows(second.id, ["One"])
+            self.assertEqual(import_pipeline.find_duplicates(second.id), {row.id: [{
+                "field_name": "national_id",
+                "note": "'national_id' Field value 'N-1' is pending in another upload"}]})
+            self.approve_whole(task)
+            self.run_next(failing_chunk=1)
+            self.assertEqual(import_pipeline.find_duplicates(second.id), {})

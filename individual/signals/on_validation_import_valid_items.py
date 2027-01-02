@@ -9,6 +9,7 @@ from django.contrib.postgres.aggregates import ArrayAgg
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import F
+from django.utils.translation import gettext_lazy as _
 
 from core.models import User
 from individual.apps import IndividualConfig
@@ -22,11 +23,14 @@ from individual.models import (
 )
 from individual.services import GroupService
 from tasks_management.apps import TasksManagementConfig
-from tasks_management.models import Task
+from tasks_management.models import Task, TaskDecision
 from tasks_management.services import TaskService
 from workflow.services import WorkflowService
 
 logger = logging.getLogger(__name__)
+
+VOTE_WHILE_WRITTEN = _("The vote was not recorded: an import of the same file, or another vote on it, is running. "
+                       "Give it again once that has ended.")
 
 
 def _pending_group_sources(upload_id):
@@ -43,6 +47,21 @@ def _mark_refused(upload_id, reason, user):
     upload.status = IndividualDataSourceUpload.Status.FAIL
     upload.error = {GROUP_STEP_ERROR: reason}
     upload.save(user=user)
+
+
+def refuse_vote_while_written(**kwargs):
+    """Before task_service.resolve_task: refuses a vote on the rows of an upload while an import or another vote
+    holds the upload's record, instead of waiting for it. Nothing of the vote is recorded: it can be given again.
+    The record is then locked until the vote's transaction ends."""
+    args, named = kwargs['data']
+    obj_data = args[0] if args else named['obj_data']
+    task = Task.objects.filter(
+        id=obj_data.get('id'), status__in=(Task.Status.RECEIVED, Task.Status.ACCEPTED), business_event__in=(
+            IndividualConfig.validation_import_valid_items, IndividualConfig.validation_upload_valid_items,
+            IndividualConfig.validation_import_group_valid_items)).first()
+    record = IndividualDataUploadRecords.objects.filter(id=task.entity_id) if task else None
+    if record and not list(record.select_for_update(skip_locked=True).values_list("id")):
+        raise ValidationError(VOTE_WHILE_WRITTEN)
 
 
 def _lock_record(upload_id):
@@ -478,22 +497,41 @@ def individuals_task(upload_id):
     ).first()
 
 
+def _votes(decisions):
+    """{(user id, row id)} of the decisions; the row id of a decision on the whole task is None."""
+    return {(str(user_id), record_id) for user_id, record_id in decisions.values_list('user_id', 'record_id')}
+
+
 def reopen_task(task, user, accepted):
-    """Gives back the approval of the rows ``accepted``, or of the whole task when None: a task it completed is open
-    again, and the votes that gave it are removed, so that the same rows can be accepted again."""
-    vote_by_vote = accepted is not None and not task.flow_id
-    given_back = set(accepted or ())
-    if task.status == Task.Status.COMPLETED and not vote_by_vote:
+    """Gives back the votes that asked for an import, so that the same rows can be decided again: those of the last
+    step of a flow, every approval of the whole task when ``accepted`` is None, else the vote of ``user`` on the rows
+    ``accepted``. A task they completed is open again. They leave the task's decisions too, where a decision hides
+    the next one of its reviewer. A rejected row stays deleted."""
+    votes = task.business_status or {}
+    decisions = TaskDecision.objects.filter(task=task, is_deleted=False)
+    approvals = decisions.filter(decision=TaskDecision.Decision.APPROVED)
+    if task.flow_id:
+        decided = decisions.filter(flow_step=task.current_step)
+        given_back = _votes(decided) - _votes(approvals.exclude(flow_step=task.current_step))
+    elif accepted is None:
+        decided = approvals.filter(record_id__isnull=True)
+        given_back = {(user_id, None) for user_id in votes}
+    else:
+        decided = approvals.filter(user=user, record_id__in=accepted)
+        given_back = {(str(user.id), row_id) for row_id in accepted}
+    if task.status == Task.Status.COMPLETED and (task.flow_id or accepted is None):
         task.status = Task.Status.ACCEPTED
-    votes = {}
-    for user_id, vote in (task.business_status or {}).items():
+    kept = {}
+    for user_id, vote in votes.items():
         if isinstance(vote, dict):
-            votes[user_id] = {
-                **vote, 'ACCEPT': [row_id for row_id in vote.get('ACCEPT', []) if row_id not in given_back]}
-        elif vote_by_vote:
-            votes[user_id] = vote
-    task.business_status = votes
+            kept[user_id] = {**vote, 'ACCEPT': [
+                row_id for row_id in vote.get('ACCEPT', []) if (user_id, row_id) not in given_back]}
+        elif (user_id, None) not in given_back:
+            kept[user_id] = vote
+    task.business_status = kept
     task.save(user=user)
+    TaskDecision.bulk_save([{'id': decision_id, 'is_deleted': True}
+                            for decision_id in decided.values_list('id', flat=True)], user, include_deleted=True)
 
 
 def fail_task(task_id, user, reason):

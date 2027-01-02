@@ -186,6 +186,22 @@ msgstr "The data could not be saved."
 msgid "The import was not started: the task queue did not answer."
 msgstr "The import was not started: the task queue did not answer."
 
+#: individual/import_pipeline.py:157
+msgid ""
+"The import was not started: the task queue did not answer. Its task is open "
+"again: approve it again."
+msgstr ""
+"The import was not started: the task queue did not answer. Its task is open "
+"again: approve it again."
+
+#: individual/signals/on_validation_import_valid_items.py:32
+msgid ""
+"The vote was not recorded: an import of the same file, or another vote on "
+"it, is running. Give it again once that has ended."
+msgstr ""
+"The vote was not recorded: an import of the same file, or another vote on "
+"it, is running. Give it again once that has ended."
+
 #: individual/views.py:43
 msgid "Invalid file type. Allowed: .csv, .xlsx"
 msgstr "Invalid file type. Allowed: .csv, .xlsx"
