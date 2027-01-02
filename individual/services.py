@@ -479,14 +479,18 @@ class GroupIndividualService(BaseService, UpdateCheckerLogicServiceMixin):
     @register_service_signal('groupindividual_service.update')
     def update(self, obj_data):
         """Updates the membership, or moves the person when ``group_id`` is another household than its own; left
-        out or null, the household is kept. The call is written whole or not at all. The membership is locked, so
-        that two moves of a person at once do not both create one."""
+        out or null, the household is kept. The call is written whole or not at all. The households, then the
+        membership are locked, so that two moves of a person at once do not both create one."""
         try:
             with transaction.atomic():
                 refused = refuse_masked_values_sent_back(self, "GroupIndividual", obj_data)
                 if refused:
                     return refused
                 group_individual_id = obj_data.get('id')
+                # Households are locked before their memberships, in id order, as the writes that add a member do.
+                own = GroupIndividual.objects.filter(id=group_individual_id).values('group_id')
+                list(Group.objects.select_for_update().filter(Q(id__in=own) | Q(id=obj_data.get('group_id')))
+                     .order_by('id').values_list('id', flat=True))
                 group_individual = GroupIndividual.objects.select_for_update().filter(
                     id=group_individual_id, is_deleted=False).first()
                 if not group_individual:
