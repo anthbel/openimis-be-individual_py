@@ -196,6 +196,14 @@ once that task is queued and becomes `FAILED` when the import is then refused or
 A row that a reviewer rejects is deleted and no later decision writes it, unless it was already written. A row already
 written is not written again by a later vote or by the approval of the whole task.
 
+With `enable_maker_checker_for_group_upload`, each vote that accepts individuals stages one `GroupDataSource` per group
+code, with these individuals and the members the group has at that moment, and opens a group task. The group is read
+again when a group task is approved: the individuals of the staged rows join the live group of that code, or a new one
+when there is none, in one call for all the rows of the code that the approval covers (every row not written yet when
+the task is approved as a whole). No member is removed: one added to the group since the vote stays, and one who left
+it is not put back. An individual whose membership of the group has ended is not added to it again by an upload. A
+group task rejected as a whole deletes the rows its vote staged, so that no other group task of the upload writes them.
+
 The status of a pipeline upload follows the rows that were written. While a valid row has no individual, the upload is
 `IN_PROGRESS` when another of its imports is queued, `FAIL` when one failed, and `WAITING_FOR_VERIFICATION` otherwise
 (a partial approval). Once every valid row has one it is `SUCCESS`, or `PARTIAL_SUCCESS` when the file also has
