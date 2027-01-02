@@ -109,7 +109,7 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
 
     def _refuse_leaving_a_household_without_its_head(self, membership):
         """Raises ValidationError, naming the household, when the membership holds its head or primary recipient
-        and the household has other live members."""
+        and the household has other persons as live members."""
         held = [label for label, holds in (
             ("head", membership.role == GroupIndividual.Role.HEAD),
             ("primary recipient", membership.recipient_type == GroupIndividual.RecipientType.PRIMARY),
@@ -117,7 +117,7 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
         if not held:
             return
         others = GroupIndividual.objects.filter(group_id=membership.group_id, is_deleted=False) \
-            .exclude(id=membership.id)
+            .exclude(individual_id=membership.individual_id)
         if others.exists():
             raise ValidationError(
                 f"the person is the {' and '.join(held)} of household {group_code(self.user, membership.group)}, "
@@ -299,13 +299,13 @@ class GroupService(
         Returns True when a membership changed.
         """
         memberships = GroupIndividual.objects.filter(group_id=group_id)
-        live = {str(membership.individual_id): membership for membership in memberships if not membership.is_deleted}
-        present = set(live) | {str(membership.individual_id) for membership in memberships}
+        live = [membership for membership in memberships if not membership.is_deleted]
+        present = {str(membership.individual_id) for membership in memberships}
         listed = {str(data['individual_id']) for data in individuals_data}
         service = GroupIndividualService(self.user)
         changed = False
-        for individual_id, membership in live.items():
-            if individual_id not in listed:
+        for membership in live:
+            if str(membership.individual_id) not in listed:
                 raise_if_failed(service.delete({'id': membership.id}))
                 changed = True
         for data in self._in_assembly_order(individuals_data):
@@ -366,7 +366,8 @@ class GroupService(
         # adding individuals that had been deleted from the group before group deletion
         with transaction.atomic():
             group_id = obj_data.get('id')
-            group_individuals = GroupIndividual.objects.filter(group_id=group_id)
+            # A former membership is already ended and keeps its dates.
+            group_individuals = GroupIndividual.objects.filter(group_id=group_id, is_deleted=False)
             for group_individual in group_individuals:
                 # cant use .delete() on query since it will completely remove instances from db instead of marking
                 # them as isDeleted
