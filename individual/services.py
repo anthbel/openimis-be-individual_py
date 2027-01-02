@@ -109,7 +109,7 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
 
     def _refuse_leaving_a_household_without_its_head(self, membership):
         """Raises ValidationError, naming the household, when the membership holds its head or primary recipient
-        and the household has other live members."""
+        and the household has other persons as live members."""
         held = [label for label, holds in (
             ("head", membership.role == GroupIndividual.Role.HEAD),
             ("primary recipient", membership.recipient_type == GroupIndividual.RecipientType.PRIMARY),
@@ -117,7 +117,7 @@ class IndividualService(BaseService, UpdateCheckerLogicServiceMixin, DeleteCheck
         if not held:
             return
         others = GroupIndividual.objects.filter(group_id=membership.group_id, is_deleted=False) \
-            .exclude(id=membership.id)
+            .exclude(individual_id=membership.individual_id)
         if others.exists():
             raise ValidationError(
                 f"the person is the {' and '.join(held)} of household {group_code(self.user, membership.group)}, "
@@ -299,13 +299,13 @@ class GroupService(
         Returns True when a membership changed.
         """
         memberships = GroupIndividual.objects.filter(group_id=group_id)
-        live = {str(membership.individual_id): membership for membership in memberships if not membership.is_deleted}
-        present = set(live) | {str(membership.individual_id) for membership in memberships}
+        live = [membership for membership in memberships if not membership.is_deleted]
+        present = {str(membership.individual_id) for membership in memberships}
         listed = {str(data['individual_id']) for data in individuals_data}
         service = GroupIndividualService(self.user)
         changed = False
-        for individual_id, membership in live.items():
-            if individual_id not in listed:
+        for membership in live:
+            if str(membership.individual_id) not in listed:
                 raise_if_failed(service.delete({'id': membership.id}))
                 changed = True
         for data in self._in_assembly_order(individuals_data):
@@ -335,10 +335,12 @@ class GroupService(
         the pending ones before its group step processes any.
 
         The first time, the rows are unsaved: one per group code of the upload, with the members of the group and
-        the individuals the upload updates, not those it creates. An upload without a group code sends nothing.
+        the individuals the upload updates, not those it creates, then one whose ``code`` is None with the
+        individuals updated by rows without a group code. An individual that a row updates has ``updated`` set. An
+        import without a group code sends nothing.
         A receiver bound before this signal refuses the upload by raising: no individual and no group is written,
         and the exception's message is the reason the upload fails. What a receiver locks the first time stays
-        locked until the groups are written, except for an import queued to celery.
+        locked until the groups are written; an import queued to celery asks again in its task.
         """
         return data_sources
 
@@ -366,7 +368,8 @@ class GroupService(
         # adding individuals that had been deleted from the group before group deletion
         with transaction.atomic():
             group_id = obj_data.get('id')
-            group_individuals = GroupIndividual.objects.filter(group_id=group_id)
+            # A former membership is already ended and keeps its dates.
+            group_individuals = GroupIndividual.objects.filter(group_id=group_id, is_deleted=False)
             for group_individual in group_individuals:
                 # cant use .delete() on query since it will completely remove instances from db instead of marking
                 # them as isDeleted
@@ -478,14 +481,18 @@ class GroupIndividualService(BaseService, UpdateCheckerLogicServiceMixin):
     @register_service_signal('groupindividual_service.update')
     def update(self, obj_data):
         """Updates the membership, or moves the person when ``group_id`` is another household than its own; left
-        out or null, the household is kept. The call is written whole or not at all. The membership is locked, so
-        that two moves of a person at once do not both create one."""
+        out or null, the household is kept. The call is written whole or not at all. The households, then the
+        membership are locked, so that two moves of a person at once do not both create one."""
         try:
             with transaction.atomic():
                 refused = refuse_masked_values_sent_back(self, "GroupIndividual", obj_data)
                 if refused:
                     return refused
                 group_individual_id = obj_data.get('id')
+                # Households are locked before their memberships, in id order, as the writes that add a member do.
+                own = GroupIndividual.objects.filter(id=group_individual_id).values('group_id')
+                list(Group.objects.select_for_update().filter(Q(id__in=own) | Q(id=obj_data.get('group_id')))
+                     .order_by('id').values_list('id', flat=True))
                 group_individual = GroupIndividual.objects.select_for_update().filter(
                     id=group_individual_id, is_deleted=False).first()
                 if not group_individual:

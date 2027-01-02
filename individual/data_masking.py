@@ -332,7 +332,11 @@ def _json_path(parts):
     is not a key, nor is a position in a list: a mask path reaches each item of a list."""
     if parts and (JSONField.get_lookups().get(parts[-1]) or KeyTransform.get_lookups().get(parts[-1])):
         parts = parts[:-1]
-    return ".".join(part for part in parts if not LIST_POSITION.fullmatch(part))
+    return ".".join(_without_positions(parts))
+
+
+def _without_positions(parts):
+    return [part for part in parts if not LIST_POSITION.fullmatch(part)]
 
 
 def _reads_relation_path(parts, path):
@@ -514,11 +518,15 @@ def export_column_mask(model, lookup):
         mask = MaskingClassStorage.get_masking_class(model.__name__)
         fields = mask.anon_fields if mask is not None and mask.masking_enabled else []
         if part == "json_ext" and fields:
-            path = ".".join(parts[index + 1:])
+            # The path as written and without its list positions: a number also names a key of an object.
+            keys = parts[index + 1:]
+            paths = dict.fromkeys((".".join(keys), ".".join(_without_positions(keys))))
             masked = [field[len(JSON_PREFIX):] for field in fields if field.startswith(JSON_PREFIX)]
-            if path and any(path == key or path.startswith(f"{key}.") for key in masked):
+            if any(path and (path == key or path.startswith(f"{key}.")) for path in paths for key in masked):
                 return mask.anonymize
-            inner = [key[len(path) + 1:] if path else key for key in masked if not path or key.startswith(f"{path}.")]
+            inner = list(dict.fromkeys(
+                key[len(path) + 1:] if path else key
+                for path in paths for key in masked if not path or key.startswith(f"{path}.")))
             if not inner:
                 return None
 

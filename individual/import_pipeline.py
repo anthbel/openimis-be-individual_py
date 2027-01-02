@@ -15,8 +15,9 @@ Stages:
    of them are in, so a duplicate split across two chunks is still found.
 3. **Review**. The usual maker-checker task, or an immediate import when
    maker-checker is off.
-4. **Import** (map, one task per chunk). Create the individuals of the valid,
-   accepted rows. Each row is linked to the individual created from it by id.
+4. **Import**. Create the individuals of the valid, accepted rows, chunk by
+   chunk, then their groups, in one transaction. Each row is linked to the
+   individual created from it by id.
 
 Executors (``individual_import_pipeline_executor``):
 
@@ -24,9 +25,8 @@ Executors (``individual_import_pipeline_executor``):
 * ``process``: a local process pool of ``individual_import_pipeline_workers``,
   for stage 1. Stage 4 runs inline: it runs inside the approval's transaction,
   where forking would close the connection the approval still needs.
-* ``celery``: one celery task per chunk, for stage 1 and for stage 4. The last
-  validation chunk to finish triggers stage 2; the last import chunk sets the
-  final status and runs the group step, which needs every individual to exist.
+* ``celery``: one celery task per chunk for stage 1; the last one to finish
+  triggers stage 2. One task for stage 4, which holds its one transaction.
 """
 import datetime
 import json
@@ -40,7 +40,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.db import DatabaseError, connections, transaction
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import Count, Exists, OuterRef, Q
 from django.db.models.fields.json import KeyTextTransform
 from django.utils.translation import gettext_lazy as _
 
@@ -134,6 +134,13 @@ def _update_state(upload_id, **changes):
         return state
 
 
+def _count(upload_id, key, increment=1):
+    """Add to a counter of the pipeline state; returns the state."""
+    with transaction.atomic():
+        state = _update_state(upload_id)
+        return _update_state(upload_id, **{key: state.get(key, 0) + increment})
+
+
 def _set_status(upload_id, status, error=None):
     values = {"status": status}
     if error is not None:
@@ -146,6 +153,9 @@ GROUP_STEP_ERROR = "group_step"
 
 CHANGED_MEANWHILE = _("The same persons or households were being changed at the same time.")
 NOT_SAVED = _("The data could not be saved.")
+NOT_QUEUED = _("The import was not started: the task queue did not answer.")
+NOT_QUEUED_TASK_OPEN = _("The import was not started: the task queue did not answer. Its task is open again: "
+                         "approve it again.")
 # The SQLSTATE of a statement stopped by another transaction: serialization failure, deadlock, lock not available.
 _CONCURRENT_CHANGE = ("40001", "40P01", "55P03")
 
@@ -169,13 +179,26 @@ def failure_error(upload_id, entries):
     return entries
 
 
-def _fail(upload_id, exc):
+def _fail(upload_id, exc, reason=None):
+    """Sets the upload FAIL for ``exc``, with ``reason``, or the message of ``exc``, as its error."""
     logger.error("Individual import pipeline failed for upload %s", upload_id, exc_info=exc)
     _set_status(
         upload_id,
         IndividualDataSourceUpload.Status.FAIL,
-        failure_error(upload_id, {"pipeline": failure_reason(exc), "timestamp": datetime.datetime.now().isoformat()}),
+        failure_error(upload_id, {
+            "pipeline": str(reason or failure_reason(exc)), "timestamp": datetime.datetime.now().isoformat()}),
     )
+
+
+class NotQueued(Exception):
+    """The task queue did not take a task."""
+
+
+def _queue(task, *arguments):
+    try:
+        task.delay(*arguments)
+    except Exception as exc:
+        raise NotQueued(str(NOT_QUEUED)) from exc
 
 
 # --- stage 0: register the upload (in the request) -------------------------
@@ -381,7 +404,7 @@ def run_validation(upload_id, user_id, in_worker=False):
         if _executor() == "celery" and not in_worker and _dispatch_in_worker():
             from individual.tasks import dispatch_task
 
-            dispatch_task.delay(str(upload_id), str(user_id))
+            _queue(dispatch_task, str(upload_id), str(user_id))
             return
         chunks = _iter_chunks(state["file"], state["content_type"], _chunk_size())
         if _executor() == "celery":
@@ -437,7 +460,7 @@ def _dispatch_celery(upload_id, user_id, chunks):
     for index, chunk in enumerate(chunks):
         if index == 0:
             check_headers(chunk.columns)
-        stage_chunk_task.delay(str(upload_id), str(user_id), _records(chunk), first_row)
+        _queue(stage_chunk_task, str(upload_id), str(user_id), _records(chunk), first_row)
         first_row += len(chunk)
         count += 1
     if not first_row:
@@ -463,13 +486,25 @@ def chunk_done(upload_id, user_id, increment=1):
     if _advance(upload_id, "chunks_done", "chunks_total", "reduced", increment):
         from individual.tasks import finish_validation_task
 
-        finish_validation_task.delay(str(upload_id), str(user_id))
+        _queue(finish_validation_task, str(upload_id), str(user_id))
 
 
 # --- stage 2: deduplicate -----------------------------------------------------
 
 def _unique_fields():
     return [field for field, props in _schema_properties().items() if "uniqueness" in props]
+
+
+def _uploads_to_import():
+    """The uploads whose valid rows can still be imported: they run, wait for a decision, or have an open approval
+    task, as an upload that is FAIL because the task queue did not take its import."""
+    from tasks_management.models import Task
+
+    open_tasks = Task.objects.filter(
+        business_event=IndividualConfig.validation_import_valid_items, is_deleted=False,
+        status__in=(Task.Status.RECEIVED, Task.Status.ACCEPTED)).values_list("entity_id", flat=True)
+    return IndividualDataSourceUpload.objects.filter(
+        Q(status__in=PENDING_STATUSES) | Q(individualdatauploadrecords__id__in=list(open_tasks))).values("id")
 
 
 def find_duplicates(upload_id, policy=None):
@@ -519,7 +554,7 @@ def find_duplicates(upload_id, policy=None):
                 is_deleted=False,
                 individual__isnull=True,
                 validations__validation_errors=[],
-                upload__status__in=PENDING_STATUSES,
+                upload__in=_uploads_to_import(),
             )
             .exclude(upload_id=upload_id)
             .annotate(pending_value=KeyTextTransform(field, "json_ext"))
@@ -576,14 +611,14 @@ def finish_validation(upload_id, user_id):
 
 def import_chunk(user_id, row_ids):
     """Create the individuals of one chunk of valid rows, linked by row id; the registered upload columns stay
-    on the row."""
+    on the row. A row rejected or imported since ``row_ids`` was read is left out."""
     from individual.upload_columns import person_json_ext
 
     schema_properties = _schema_properties()
     with transaction.atomic():
         rows = list(
             IndividualDataSource.objects.select_for_update()
-            .filter(id__in=row_ids, individual__isnull=True)
+            .filter(id__in=row_ids, individual__isnull=True, is_deleted=False)
         )
         individuals = []
         for row in rows:
@@ -606,6 +641,8 @@ def import_chunk(user_id, row_ids):
 
 
 def _rows_to_import(upload_id, accepted=None):
+    """The valid rows of the upload without an individual (only the ``accepted`` ones when given), rejected ones
+    left out."""
     rows = IndividualDataSource.objects.filter(
         upload_id=upload_id,
         individual__isnull=True,
@@ -614,73 +651,97 @@ def _rows_to_import(upload_id, accepted=None):
     )
     if isinstance(accepted, list):
         rows = rows.filter(id__in=accepted)
-    return list(rows.values_list("id", flat=True))
-
-
-def _id_chunks(ids):
-    size = _chunk_size()
-    return [ids[start:start + size] for start in range(0, len(ids), size)]
+    return rows
 
 
 def run_import(upload_id, user_id, accepted=None):
-    """Import the valid rows of the upload (only ``accepted`` ones when given), here."""
-    ids = _rows_to_import(upload_id, accepted)
-    chunks = _id_chunks(ids)
-    # Inline even with the process executor: this runs inside the approval's
-    # transaction, and a pool would close the connection it still needs.
-    _update_state(upload_id, import_total=len(chunks), import_done=0, import_finished=False)
-    for done, chunk in enumerate(chunks, start=1):
-        import_chunk(str(user_id), chunk)
-        _update_state(upload_id, import_done=done)
-    _update_state(upload_id, import_finished=True)
-    _finish_import(upload_id)
-    return len(ids)
+    """Import the valid rows of the upload (only ``accepted`` ones when given), here, in the caller's transaction.
 
-
-def dispatch_import(upload_id, user_id, accepted=None):
-    """Queue one celery task per chunk of rows to import; return the number of chunks.
-
-    The last chunk to finish runs ``finish_import``: the final status, the
-    reporting copy and the group step. Tasks are queued once the current
-    transaction commits (the approval runs in one), so they see the chunk count.
+    Inline even with the process executor: a pool would close the connection the transaction still needs.
     """
-    from individual.tasks import import_chunk_task
-
-    chunks = _id_chunks(_rows_to_import(upload_id, accepted))
-    if not chunks:
-        return 0
-    _set_status(upload_id, IndividualDataSourceUpload.Status.IN_PROGRESS)
-    _update_state(upload_id, import_total=len(chunks), import_done=0, import_finished=False)
-    for chunk in chunks:
-        arguments = (str(upload_id), str(user_id), [str(row_id) for row_id in chunk])
-        transaction.on_commit(lambda arguments=arguments: import_chunk_task.delay(*arguments))
-    return len(chunks)
-
-
-def import_chunk_done(upload_id, user_id):
-    """Count a finished import chunk; the last one finishes the import, once."""
-    if _advance(upload_id, "import_done", "import_total", "import_finished"):
-        from individual.tasks import finish_import_task
-
-        finish_import_task.delay(str(upload_id), str(user_id))
-
-
-def finish_import(upload_id, user_id):
-    """After the last import chunk: final status, reporting copy, then the group step."""
-    from individual.models import IndividualDataUploadRecords
-    from individual.signals.on_validation_import_valid_items import (
-        IndividualItemsImportTaskCompletionEvent, written_whole,
-    )
-
+    ids = list(_rows_to_import(upload_id, accepted).values_list("id", flat=True))
+    size = _chunk_size()
+    imported = sum(import_chunk(str(user_id), ids[start:start + size]) for start in range(0, len(ids), size))
     _finish_import(upload_id)
-    _synchronize_reporting(upload_id, user_id)
-    record = IndividualDataUploadRecords.objects.filter(data_upload_id=upload_id, is_deleted=False).first()
-    if record is not None:
-        user = User.objects.get(id=user_id)
-        with written_whole(upload_id, user):
-            IndividualItemsImportTaskCompletionEvent(
-                valid_items_workflow(record), record, upload_id, user
-            ).run_group_step()
+    return imported
+
+
+def queue_import(upload_id, user_id, accepted=None):
+    """Queue the import of the rows an approval accepts; False when none is left to import.
+
+    One task imports them all (``run_queued_import``). It is sent once the current transaction commits, so
+    that it sees the approval. When the queue does not take it, ``_import_not_queued`` gives the approval back.
+    """
+    from individual.tasks import import_rows_task
+
+    if not _rows_to_import(upload_id, accepted).exists():
+        return False
+    _set_status(upload_id, IndividualDataSourceUpload.Status.IN_PROGRESS, {})
+    _count(upload_id, "import_total")
+
+    def send():
+        try:
+            _queue(import_rows_task, str(upload_id), str(user_id), accepted)
+        except NotQueued as exc:
+            _import_not_queued(upload_id, user_id, accepted, exc)
+
+    transaction.on_commit(send)
+    return True
+
+
+def run_queued_import(upload_id, user_id, accepted=None):
+    """What an approval queued, in a worker: the individuals of the rows it accepts and their groups, in one
+    transaction. Run again, it finds the rows imported and the upload's status set, and changes nothing."""
+    from individual.models import IndividualDataUploadRecords
+    from individual.signals.on_validation_import_valid_items import IndividualItemsImportTaskCompletionEvent
+
+    in_progress = IndividualDataSourceUpload.objects.filter(
+        id=upload_id, status=IndividualDataSourceUpload.Status.IN_PROGRESS)
+    if not _rows_to_import(upload_id, accepted).exists() and not in_progress.exists():
+        return
+    user = User.objects.get(id=user_id)
+    record = IndividualDataUploadRecords.objects.get(data_upload_id=upload_id, is_deleted=False)
+    event = IndividualItemsImportTaskCompletionEvent(
+        valid_items_workflow(record), record, upload_id, user, accepted)
+    try:
+        event.write_whole(lambda: run_import(upload_id, user_id, accepted))
+    except Exception as exc:
+        _import_failed(upload_id, user, accepted, exc)
+        raise
+    synchronize_reporting_on_commit(upload_id, user_id)
+
+
+@transaction.atomic
+def _import_failed(upload_id, user, accepted, exc):
+    """Ends a queued import that was refused or stopped, and wrote nothing: the upload is FAIL and its task FAILED,
+    with the same reason. A vote that fails once the whole task is approved ends neither: the import of that
+    approval takes its rows too."""
+    from individual.signals.on_validation_import_valid_items import fail_task, individuals_task
+    from tasks_management.models import Task
+
+    task = individuals_task(upload_id)
+    _count(upload_id, "import_done")
+    if accepted is not None and task is not None and not task.flow_id and task.status == Task.Status.COMPLETED:
+        logger.warning("Import of a vote on upload %s failed; its approval imports the rows", upload_id, exc_info=exc)
+        return
+    _fail(upload_id, exc)
+    if task is not None:
+        fail_task(task.id, user, failure_reason(exc))
+
+
+@transaction.atomic
+def _import_not_queued(upload_id, user_id, accepted, exc):
+    """The upload is FAIL, and its task open again without the votes that asked for this import, so that the same
+    approval can be given again. The import is counted no more."""
+    from individual.signals.on_validation_import_valid_items import individuals_task, reopen_task
+    from tasks_management.models import Task
+
+    task = individuals_task(upload_id)
+    _count(upload_id, "import_total", -1)
+    if task is not None:
+        reopen_task(task, User.objects.get(id=user_id), accepted)
+    task_open = task is not None and task.status == Task.Status.ACCEPTED
+    _fail(upload_id, exc, NOT_QUEUED_TASK_OPEN if task_open else None)
 
 
 def _synchronize_reporting(upload_id, user_id):
@@ -699,18 +760,29 @@ def synchronize_reporting_on_commit(upload_id, user_id):
 
 
 def _finish_import(upload_id):
-    rows = IndividualDataSource.objects.filter(upload_id=upload_id, is_deleted=False)
-    total = rows.count()
-    valid = rows.filter(validations__validation_errors=[]).count()
-    if valid == total:
+    """Set the status the rows give the upload after an import.
+
+    While a valid row has no individual, an upload that failed stays FAIL; another is IN_PROGRESS when a further
+    import is queued, else WAITING_FOR_VERIFICATION. Then SUCCESS, or PARTIAL_SUCCESS with invalid rows.
+    """
+    state = _count(upload_id, "import_done")
+    rows = IndividualDataSource.objects.filter(upload_id=upload_id, is_deleted=False).aggregate(
+        total=Count("id"), valid=Count("id", filter=Q(validations__validation_errors=[])))
+    if _rows_to_import(upload_id).exists():
+        if IndividualDataSourceUpload.objects.get(id=upload_id).status == IndividualDataSourceUpload.Status.FAIL:
+            return
+        queued = state["import_done"] < state.get("import_total", 0)
+        _set_status(upload_id, IndividualDataSourceUpload.Status.IN_PROGRESS if queued
+                    else IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION)
+    elif rows["valid"] == rows["total"]:
         _set_status(upload_id, IndividualDataSourceUpload.Status.SUCCESS, {})
     else:
         _set_status(upload_id, IndividualDataSourceUpload.Status.PARTIAL_SUCCESS, {
             "error": "Partial success due to some invalid entries",
             "timestamp": datetime.datetime.now().isoformat(),
             "upload_id": str(upload_id),
-            "total_valid_entries": valid,
-            "total_entries": total,
+            "total_valid_entries": rows["valid"],
+            "total_entries": rows["total"],
         })
 
 
@@ -734,7 +806,8 @@ def progress(upload):
     """Where a pipeline upload stands: {"stage", "done", "total", "duplicates"}, or None.
 
     ``total`` is None until the number of chunks is known (the file is still
-    being read); a client then shows an indeterminate bar.
+    being read); a client then shows an indeterminate bar. An import counts as
+    one: its rows appear together, when it commits.
     """
     state = (upload.json_ext or {}).get("pipeline")
     if not isinstance(state, dict):
@@ -753,11 +826,10 @@ def process_pipeline_import_individuals_workflow(user_uuid, upload_uuid):
 
 
 def process_pipeline_valid_individuals_workflow(user_uuid, upload_uuid, accepted=None):
-    if _executor() == "celery":
-        chunks = dispatch_import(upload_uuid, user_uuid, accepted)
-        if chunks:
-            # The approval event skips its group step: finish_import runs it.
-            return {"deferred": True, "chunks": chunks}
+    if _executor() == "celery" and queue_import(upload_uuid, user_uuid, accepted):
+        # The approval event skips its group step: run_queued_import runs it.
+        return {"deferred": True}
+    _count(upload_uuid, "import_total")
     imported = run_import(upload_uuid, user_uuid, accepted)
     synchronize_reporting_on_commit(upload_uuid, user_uuid)
     return {"imported": imported}

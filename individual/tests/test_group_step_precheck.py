@@ -15,7 +15,7 @@ from individual.models import (
 )
 from individual.services import GroupService, IndividualImportService
 from individual.signals.on_validation_import_valid_items import IndividualItemsImportTaskCompletionEvent
-from individual.tasks import finish_import_task
+from individual.tasks import import_rows_task
 from tasks_management.models import Task, TaskExecutor, TaskGroup
 from tasks_management.services import TaskService
 
@@ -159,15 +159,17 @@ class GroupStepPrecheckTest(TestCase):
         self.assertEqual([call["codes"] for call in self.calls], [["PRECHECK-1", "PRECHECK-2"], ["PRECHECK-1"]])
 
     @mock.patch.object(IndividualImportService, "synchronize_data_for_reporting")
-    def test_a_refusal_in_the_last_import_task_fails_the_upload(self, _sync):
-        upload, record = self.upload(
-            "PRECHECK-1", "PRECHECK-2", workflow=import_pipeline.PIPELINE_IMPORT_WORKFLOW)
+    def test_a_refusal_in_the_queued_import_task_fails_the_upload(self, _sync):
+        upload, _ = self.upload("PRECHECK-1", "PRECHECK-2", workflow=import_pipeline.PIPELINE_IMPORT_WORKFLOW)
+        rows = IndividualDataSource.objects.filter(upload=upload)
+        rows.update(individual=None, validations={"validation_errors": []})
         self.refusal = "upload refused: PRECHECK-2"
         with mock.patch.object(IndividualConfig, "enable_maker_checker_for_group_upload", False):
-            result = finish_import_task.apply(args=(str(upload.id), str(self.user.id)))
+            result = import_rows_task.apply(args=(str(upload.id), str(self.user.id)))
         self.assertTrue(result.failed())
         self.assert_failed_with_nothing_grouped(upload, "pipeline")
         self.assertIn("timestamp", upload.error)
+        self.assertFalse(rows.filter(individual__isnull=False).exists())
 
     def test_a_failed_upload_workflow_keeps_the_refusal_of_the_group_step(self):
         upload, _ = self.upload("PRECHECK-1")

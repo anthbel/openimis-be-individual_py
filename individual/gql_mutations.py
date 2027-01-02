@@ -556,7 +556,7 @@ class CreateGroupAndMoveIndividualMutation(BaseHistoryModelCreateMutationMixin, 
         super()._validate_mutation(user, **data)
 
         required_perms = IndividualConfig.gql_group_create_perms + IndividualConfig.gql_group_update_perms
-        if not user.has_perms(required_perms):
+        if not user.has_perms(required_perms, list_evaluation_or=False):
             raise PermissionDenied(_("unauthorized"))
         check_new_group_location(user, data)
 

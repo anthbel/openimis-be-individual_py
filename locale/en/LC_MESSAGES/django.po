@@ -170,6 +170,10 @@ msgstr "Individual %(id)s is not deleted."
 msgid "individual.validation.validate_create_group_and_individual.group_individual_does_not_exist"
 msgstr "GroupIndividual does not exist."
 
+#: individual/validation.py:80
+msgid "individual.validation.already_member"
+msgstr "This person is already a member of this household."
+
 #: individual/validation.py:100
 msgid "individual.validation.validate_group_task_pending"
 msgstr "There is one task pending for the group %(group_id)s."
@@ -181,6 +185,26 @@ msgstr "The same persons or households were being changed at the same time."
 #: individual/import_pipeline.py:148
 msgid "The data could not be saved."
 msgstr "The data could not be saved."
+
+#: individual/import_pipeline.py:156
+msgid "The import was not started: the task queue did not answer."
+msgstr "The import was not started: the task queue did not answer."
+
+#: individual/import_pipeline.py:157
+msgid ""
+"The import was not started: the task queue did not answer. Its task is open "
+"again: approve it again."
+msgstr ""
+"The import was not started: the task queue did not answer. Its task is open "
+"again: approve it again."
+
+#: individual/signals/on_validation_import_valid_items.py:32
+msgid ""
+"The vote was not recorded: an import of the same file, or another vote on "
+"it, is running. Give it again once that has ended."
+msgstr ""
+"The vote was not recorded: an import of the same file, or another vote on "
+"it, is running. Give it again once that has ended."
 
 #: individual/views.py:43
 msgid "Invalid file type. Allowed: .csv, .xlsx"

@@ -55,7 +55,11 @@ It is dedicated to be deployed as a module of [openimis-be_py](https://github.co
   - create
 
 `GroupIndividualService.update` (`editIndividualInGroup`) given the `group_id` of another household moves the person: the membership is ended and a new one is created in that household. Given no `group_id`, or null, it changes the membership in its household. A move is written whole or not at all: when either step is refused or fails, a receiver of the `groupindividual_service` signals included, nothing changes and the answer is the error. The new membership keeps the person and the `json_ext` of the former one, except what the call gives. It has the `role` and `recipient_type` the call gives, or none: those of the former membership belong to the household left. So the head and the primary recipient of the household joined stay in place, unless the call gives `role` `HEAD` or `recipient_type` `PRIMARY`, which replaces the holder; a person who joins a household without other members, neither given, becomes its head and primary recipient. In the household left, no one is appointed head or primary recipient in the person's place.
-`CreateGroupAndMoveIndividualService.create` (`createGroupAndMoveIndividual`) creates a household and moves the person to it by the same rule, or creates nothing. It refuses a membership that has ended or that the user may not see, and the mutation, as `createGroup`, a `locationId` outside the user's locations. With `check_group_individual_update` or `check_group_create` on, the same checks are made and an approval task is opened; the household is created when the task is completed, and a move refused then leaves the task `FAILED` with the reason.
+`CreateGroupAndMoveIndividualService.create` (`createGroupAndMoveIndividual`) creates a household and moves the person to it by the same rule, or creates nothing. It refuses a membership that has ended or that the user may not see, and the mutation, as `createGroup`, a `locationId` outside the user's locations. With `check_group_individual_update` or `check_group_create` on, the same checks are made and an approval task is opened; the household is created when the task is completed, and a move refused then leaves the task `FAILED` with the reason. The mutation requires both the group create and the group update rights.
+
+A person holds one live membership of a household. `GroupIndividualService.create`, a move, and an update that gives a membership another person are refused (`individual.validation.already_member`) when the person is already a live member there; a person whose membership ended is added again. The household is locked while this is checked, so two additions at once write one membership. Where the database holds a person twice in a household, both memberships can still be edited and removed, and `updateGroup` leaving the person out ends both.
+
+`deleteGroup` ends the live memberships of the household and deletes it; a membership that had already ended keeps its dates.
 
 Saving a group that has a location gives that location to its live members (memberships not deleted); a former member keeps their own.
 
@@ -79,6 +83,8 @@ Such a user sees the groups in their locations and the groups without a location
 The `group` and `groupHistory` queries and `groupExport` follow it through `Group.get_queryset`. Within a group the user sees, a group's `head`, its `jsonExt` and `groupExport` still show a member the person rule above hides (a soft-deleted person without a location).
 
 An enrolment (`confirmIndividualEnrollment`, `confirmGroupEnrollment`, through `select_individuals_to_benefit_plan` and `select_groups_to_benefit_plan`) selects only the persons and groups the user may see, as the `individual` and `group` queries scope them by the user's locations; `individualEnrollmentSummary` and `groupEnrollmentSummary` count within the same scope, so the preview matches the enrolment.
+
+A lookup by node id (`node(id)`) needs the right its list query checks: `gql_group_search_perms` for a group, a membership and their history, `gql_individual_search_perms` for every other type of the module.
 
 ## Configuration options (can be changed via core.ModuleConfiguration)
 * gql_individual_search_perms: required rights to call individual GraphQL Query (default: ["159001"])
@@ -121,7 +127,7 @@ The connections of this module, and those other modules build with `individual.g
 
 An export column of `individualExport`, `groupExport` and `groupIndividualExport` is one of the exported model's own columns (by field or column name), its `json_ext` or a `json_ext` key (`jsonExt.<key>`), or, for `groupIndividualExport`, one of the person's `individual.id`, `individual.firstName`, `individual.lastName` and `individual.dob`. Any other column, one following any other relation included, is refused before the export runs, naming the column (`the export column <column> is not exportable`), whoever the user.
 
-`individualExport`, `groupExport` and `groupIndividualExport` read the stored values, which no other mask reaches, so for a user without the masked-data right the file is written with the columns reading a masked field masked, as the queries mask them: a column of a masked field (the person's columns of `groupIndividualExport` included) holds the string mask, and a `jsonExt` column, unfolded or by key, holds its masked keys masked and its other keys in clear. A user with the right exports the stored values. A mask whose fields cannot be computed fails the export and writes no file. The exporters belong to this module's `Query`: in the assembled schema, which combines it with the queries of other modules, the export settings of those modules (`related_field`, `object_type`) do not apply to them, so `customFilters` filter `individualExport` on the persons' and `groupExport` on the groups' `json_ext`.
+`individualExport`, `groupExport` and `groupIndividualExport` read the stored values, which no other mask reaches, so for a user without the masked-data right the file is written with the columns reading a masked field masked, as the queries mask them: a column of a masked field (the person's columns of `groupIndividualExport` included) holds the string mask, and a `jsonExt` column, unfolded or by key, holds its masked keys masked and its other keys in clear. A list position in a column (`jsonExt.contacts.0.phone`) does not change what is masked. A user with the right exports the stored values. A mask whose fields cannot be computed fails the export and writes no file. The exporters belong to this module's `Query`: in the assembled schema, which combines it with the queries of other modules, the export settings of those modules (`related_field`, `object_type`) do not apply to them, so `customFilters` filter `individualExport` on the persons' and `groupExport` on the groups' `json_ext`.
 
 
 ## openIMIS Modules Dependencies
@@ -158,12 +164,12 @@ file from `default_storage`: the backend and the workers must share its storage
    individuals, and against other uploads still pending. Because comparison
    happens after all chunks are in, a duplicate split across chunks is found.
 3. **Review**: the usual maker-checker task (or an immediate import).
-4. **Import** (per chunk): individuals are created from the accepted valid rows
-   and linked to their row by id.
+4. **Import** (one transaction): individuals are created from the accepted valid
+   rows, chunk by chunk, and linked to their row by id, then grouped.
 
 | Config key | Default | Meaning |
 |---|---|---|
-| `individual_import_pipeline_executor` | `auto` | `auto` (the fastest available: `celery` when async mutations are on, `inline` otherwise), `inline`, `process` (local process pool, for validation; the import runs inline in the approval) or `celery` (one task per chunk for validation and for import; the last import chunk runs the group step) |
+| `individual_import_pipeline_executor` | `auto` | `auto` (the fastest available: `celery` when async mutations are on, `inline` otherwise), `inline`, `process` (local process pool, for validation; the import runs inline in the approval) or `celery` (one task per chunk for validation, one task for the import and its groups) |
 | `individual_import_pipeline_chunk_size` | `5000` | rows per chunk |
 | `individual_import_pipeline_workers` | `4` | processes for the `process` executor |
 | `individual_import_pipeline_dispatch` | `worker` | `celery` executor only: `worker` reads the file and queues its chunks in a worker, so the request returns at once; `request` does it in the request |
@@ -179,7 +185,8 @@ import of 970,125 individuals 213 s, about 550 MB in the parent process.
 `status` moves `TRIGGERED` → `IN_PROGRESS` → `WAITING_FOR_VERIFICATION` →
 (approval) `IN_PROGRESS` → `SUCCESS` / `PARTIAL_SUCCESS` / `FAIL`; `progress` is
 `{"stage": "validation" | "import", "done", "total", "duplicates"}` for pipeline
-uploads (`total` is null while the file is still being read). The approval
+uploads (`total` is null while the file is still being read; the import counts
+its approved imports, each written at once). The approval
 mutation completing only means the import is queued: the upload status says when
 it is done. The upload history dialog polls while an upload is running.
 
@@ -187,11 +194,51 @@ An upload's individuals and groups are written in one transaction. When a receiv
 `group_service.precheck_upload` signal refuses the upload, or an error stops it, none of them is written: the
 status is `FAIL`, `error` holds the reason, and the approval task is `FAILED` with the same reason under
 `completion_error` of its `json_ext`. The signal is sent before the first individual is written, with the groups
-the file names. Three cases write in more than one transaction: a partial approval writes each vote on its own, a
-group task writes the groups once it is approved, after the individuals, and an import queued to celery writes its
-individuals chunk by chunk, then all its groups together. The task of a queued import is `COMPLETED` once its
-chunks are queued, and stays so when a chunk or the groups then fail: only the upload is `FAIL`, with the reason in
-`error`.
+the file names and, for an update, every individual it changes, whether or not its row names a group. Two cases write
+in more than one transaction: a partial approval writes each vote on its own, and a group task writes the groups once
+it is approved, after the individuals. An import queued to celery runs in one task. The approval task is `COMPLETED`
+once that task is queued and becomes `FAILED` when the import is then refused or stops.
+
+A row that a reviewer rejects is deleted and no later decision writes it, unless it was already written. A row already
+written is not written again by a later vote or by the approval of the whole task.
+
+With `enable_maker_checker_for_group_upload`, each vote that accepts individuals stages one `GroupDataSource` per group
+code, with these individuals and the members the group has at that moment, and opens a group task. The group is read
+again when a group task is approved: the individuals of the staged rows join the live group of that code, or a new one
+when there is none, in one call for all the rows of the code that the approval covers (every row not written yet when
+the task is approved as a whole). No member is removed: one added to the group since the vote stays, and one who left
+it is not put back. An individual whose membership of the group has ended is not added to it again by an upload. A
+group task rejected as a whole deletes the rows its vote staged, so that no other group task of the upload writes them.
+
+The status of a pipeline upload follows the rows that were written. While a valid row has no individual, the upload is
+`IN_PROGRESS` when another of its imports is queued, `FAIL` when one failed, and `WAITING_FOR_VERIFICATION` otherwise
+(a partial approval). Once every valid row has one it is `SUCCESS`, or `PARTIAL_SUCCESS` when the file also has
+invalid rows.
+The SQL workflows compare the rows written with the rows of the file when the whole task is approved; a vote leaves the
+status as it is.
+
+When the task queue does not answer, the upload is `FAIL` with the reason under `pipeline` of `error`, and nothing was
+written. If an approval asked for the import, its task is open again, and the reason says to approve it again. The votes
+that asked for it are taken back, in `business_status` and in the task's decisions: the vote that accepted those rows;
+else every approval of the whole task; or, in an approval flow, every vote of its last step, whose reviewers are all
+asked again; a row it rejected stays deleted. The votes of earlier steps stay, and so do those of other reviewers on
+rows already written. Until the task is closed, the rows still count as pending for the unique fields of other files. If
+the file was being validated, or needs no approval, upload it again.
+An import that failed after it was queued leaves its task `FAILED`, which takes no further approval: the file is
+uploaded again, without the rows that earlier votes wrote.
+
+While an import of an upload runs, a vote or an approval on that upload is refused at once, and nothing of it is
+recorded: give it again once the import has ended. Two votes on the same upload at the same moment are treated in the
+same way. An import waits for its turn.
+
+An import whose worker stopped leaves the upload `IN_PROGRESS`. Only in that status, and when the whole task was
+approved, run its celery task again: `celery -A openIMIS call individual.import_pipeline.import_rows --args
+'["<upload id>", "<user id>"]'`. It imports the rows that have no individual and groups them; run twice, it creates no
+individual twice. Do not run it for an upload that is `FAIL`: its file may have been uploaded again since.
+
+Deploy the backend and the workers together: a worker of an earlier version discards the import that the backend
+queues, and the upload stays `IN_PROGRESS`.
+
 The reporting index receives the individuals once they are committed.
 
 ## Upload visibility

@@ -51,9 +51,7 @@ class GroupIndividualValidation(BaseModelValidation):
 
     @classmethod
     def validate_create(cls, user, **data):
-        errors = [
-            *check_if_group_id(data)
-        ]
+        errors = check_if_group_id(data) or validate_not_already_member(data['group_id'], data.get('individual_id'))
         if errors:
             raise ValidationError(errors)
 
@@ -61,7 +59,8 @@ class GroupIndividualValidation(BaseModelValidation):
     def validate_update(cls, user, **data):
         errors = [
             *check_if_group_id(data),
-            *validate_group_task_pending(data)
+            *validate_group_task_pending(data),
+            *validate_new_place_not_taken(data),
         ]
         if errors:
             raise ValidationError(errors)
@@ -74,6 +73,25 @@ def check_if_group_id(data):
         return []
 
     return [{"message": _("individual.validation.check_if_group_id")}]
+
+
+def validate_not_already_member(group_id, individual_id):
+    """Refuses a second live membership of a person in a household. The household stays locked until the
+    transaction ends, so that of two additions at once the second reads the first."""
+    if not individual_id:
+        return []
+    Group.objects.select_for_update().filter(id=group_id).first()
+    if GroupIndividual.objects.filter(group_id=group_id, individual_id=individual_id, is_deleted=False).exists():
+        return [{"message": _("individual.validation.already_member")}]
+    return []
+
+
+def validate_new_place_not_taken(data):
+    """``validate_not_already_member`` for an update that gives the membership another person or household."""
+    group_id, individual_id = data.get('group_id'), data.get('individual_id')
+    if GroupIndividual.objects.filter(id=data.get('id'), group_id=group_id, individual_id=individual_id).exists():
+        return []
+    return validate_not_already_member(group_id, individual_id)
 
 
 def validate_group_task_pending(data):

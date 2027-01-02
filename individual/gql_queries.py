@@ -9,6 +9,7 @@ import graphene_django_optimizer as gql_optimizer
 from core import prefix_filterset, ExtendedConnection
 from core.gql_queries import UserGQLType
 from core.schema import OrderedDjangoFilterConnectionField
+from individual.access import NodeRightMixin
 from individual.apps import IndividualConfig
 from individual.data_masking import (
     check_filter_lookups, custom_filter_lookups, filter_lookups, lists_masked_reverse_relation, mask_once,
@@ -115,10 +116,11 @@ def _masked_dob(root, info, masking_model):
     return dob.isoformat() if hasattr(dob, "isoformat") else dob
 
 
-class IndividualGQLType(MaskedFilterObjectType):
+class IndividualGQLType(NodeRightMixin, MaskedFilterObjectType):
     """A person, masked by the person mask on every path reaching it for a user without the masked-data
     right; ``dob`` is a string so that it can carry the mask."""
 
+    node_perms = "gql_individual_search_perms"
     uuid = graphene.String(source='uuid')
     dob = graphene.String(required=True, description="YYYY-MM-DD, or the mask when masked")
     groupindividuals = MaskedFilterConnectionField("individual.gql_queries.GroupIndividualGQLType", required=True)
@@ -168,9 +170,10 @@ class IndividualGQLType(MaskedFilterObjectType):
 _SCOPED_FOR = "_individual_scoped_for"
 
 
-class IndividualHistoryGQLType(MaskedFilterObjectType):
+class IndividualHistoryGQLType(NodeRightMixin, MaskedFilterObjectType):
     """A person record, masked as ``IndividualGQLType`` is."""
 
+    node_perms = "gql_individual_search_perms"
     uuid = graphene.String(source='uuid')
     user_updated = graphene.Field(UserGQLType)
     dob = graphene.String(required=True, description="YYYY-MM-DD, or the mask when masked")
@@ -206,7 +209,8 @@ class IndividualHistoryGQLType(MaskedFilterObjectType):
         return queryset.filter(id__in=accessible_uuids)
 
 
-class IndividualDataSourceUploadGQLType(ScopedQuerysetMixin, DjangoObjectType):
+class IndividualDataSourceUploadGQLType(NodeRightMixin, ScopedQuerysetMixin, DjangoObjectType):
+    node_perms = "gql_individual_search_perms"
     uuid = graphene.String(source='uuid')
     json_ext = graphene.JSONString()
     progress = graphene.JSONString()
@@ -240,9 +244,10 @@ class IndividualDataSourceUploadGQLType(ScopedQuerysetMixin, DjangoObjectType):
         connection_class = ExtendedConnection
 
 
-class IndividualDataSourceGQLType(ScopedQuerysetMixin, MaskedFilterObjectType):
+class IndividualDataSourceGQLType(NodeRightMixin, ScopedQuerysetMixin, MaskedFilterObjectType):
     """An upload row, masked with its validation errors by the person mask on every path reaching it."""
 
+    node_perms = "gql_individual_search_perms"
     uuid = graphene.String(source='uuid')
 
     class Meta:
@@ -261,7 +266,8 @@ class IndividualDataSourceGQLType(ScopedQuerysetMixin, MaskedFilterObjectType):
         connection_class = ExtendedConnection
 
 
-class GroupGQLType(MaskedFilterObjectType):
+class GroupGQLType(NodeRightMixin, MaskedFilterObjectType):
+    node_perms = "gql_group_search_perms"
     uuid = graphene.String(source='uuid')
     head = graphene.Field(IndividualGQLType)
     groupindividuals = MaskedFilterConnectionField("individual.gql_queries.GroupIndividualGQLType", required=True)
@@ -296,7 +302,8 @@ class GroupGQLType(MaskedFilterObjectType):
         return Group.get_queryset(queryset, info.context.user)
 
 
-class GroupHistoryGQLType(MaskedFilterObjectType):
+class GroupHistoryGQLType(NodeRightMixin, MaskedFilterObjectType):
+    node_perms = "gql_group_search_perms"
     uuid = graphene.String(source='uuid')
     user_updated = graphene.Field(UserGQLType)
     head = graphene.Field(IndividualGQLType)
@@ -333,9 +340,10 @@ class GroupHistoryGQLType(MaskedFilterObjectType):
         return queryset.filter(id__in=accessible_uuids)
 
 
-class GroupIndividualGQLType(MaskedFilterObjectType):
+class GroupIndividualGQLType(NodeRightMixin, MaskedFilterObjectType):
     """A membership, masked by the membership mask on every path reaching it."""
 
+    node_perms = "gql_group_search_perms"
     uuid = graphene.String(source='uuid')
 
     class Meta:
@@ -360,7 +368,8 @@ class GroupIndividualGQLType(MaskedFilterObjectType):
         return GroupIndividual.get_queryset(queryset, info.context.user)
 
 
-class GroupIndividualHistoryGQLType(MaskedFilterObjectType):
+class GroupIndividualHistoryGQLType(NodeRightMixin, MaskedFilterObjectType):
+    node_perms = "gql_group_search_perms"
     uuid = graphene.String(source='uuid')
     user_updated = graphene.Field(UserGQLType)
 
@@ -393,7 +402,8 @@ class GroupIndividualHistoryGQLType(MaskedFilterObjectType):
             queryset.filter(group__id__in=accessible_uuids), info.context.user)
 
 
-class IndividualDataUploadQGLType(ScopedQuerysetMixin, DjangoObjectType, JsonExtMixin):
+class IndividualDataUploadQGLType(NodeRightMixin, ScopedQuerysetMixin, DjangoObjectType, JsonExtMixin):
+    node_perms = "gql_individual_search_perms"
     uuid = graphene.String(source='uuid')
 
     class Meta:
@@ -411,9 +421,10 @@ class IndividualDataUploadQGLType(ScopedQuerysetMixin, DjangoObjectType, JsonExt
         connection_class = ExtendedConnection
 
 
-class GroupDataSourceGQLType(ScopedQuerysetMixin, MaskedFilterObjectType):
+class GroupDataSourceGQLType(NodeRightMixin, ScopedQuerysetMixin, MaskedFilterObjectType):
     """A group upload row, masked with its validation errors by the group mask on every path reaching it."""
 
+    node_perms = "gql_individual_search_perms"
     uuid = graphene.String(source='uuid')
 
     class Meta:

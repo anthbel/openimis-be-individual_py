@@ -202,15 +202,12 @@ class ImportPipelineTests(TestCase):
             self.addCleanup(patcher.stop)
 
     @patch.object(IndividualImportService, "synchronize_data_for_reporting")
-    def test_celery_import_runs_in_chunks_then_groups_once(self, _sync):
+    def test_celery_import_runs_in_one_task_then_groups_once(self, _sync):
         from individual.models import GroupDataSource
-        from individual.tasks import (
-            dispatch_task, finish_import_task, finish_validation_task, import_chunk_task, stage_chunk_task,
-        )
+        from individual.tasks import dispatch_task, finish_validation_task, import_rows_task, stage_chunk_task
 
         IndividualConfig.individual_import_pipeline_executor = "celery"
-        self._run_tasks_here(dispatch_task, stage_chunk_task, finish_validation_task,
-                             import_chunk_task, finish_import_task)
+        self._run_tasks_here(dispatch_task, stage_chunk_task, finish_validation_task, import_rows_task)
         header = HEADER + ",group_code,individual_role"
         upload = self._upload([
             self._row("Alice", "G-1") + ",G1,HEAD",
@@ -219,20 +216,21 @@ class ImportPipelineTests(TestCase):
         ], header=header)
         record = IndividualDataUploadRecords.objects.get(data_upload=upload)
 
-        # The approval only queues the chunks; they run once its transaction commits.
-        with self.captureOnCommitCallbacks(execute=True) as queued:
+        # The approval only queues the import; it runs once its transaction commits.
+        with self.captureOnCommitCallbacks(execute=True):
             event = IndividualItemsImportTaskCompletionEvent(
                 import_pipeline.valid_items_workflow(record), record, upload.id, self.admin
             )
             event.run_workflow()
+            import_rows_task.delay.assert_not_called()
         self.assertTrue(event.workflow_deferred)
-        self.assertEqual(len(queued), 2)  # 3 rows, chunks of 2
+        import_rows_task.delay.assert_called_once()  # 3 rows, chunks of 2
 
         upload.refresh_from_db()
         state = upload.json_ext["pipeline"]
-        self.assertEqual((state["import_done"], state["import_total"], state["import_finished"]), (2, 2, True))
+        self.assertEqual((state["import_done"], state["import_total"]), (1, 1))
         self.assertEqual(IndividualDataSource.objects.filter(upload=upload, individual__isnull=False).count(), 3)
-        # The group step ran once, after the last chunk: one data source per group
+        # The group step ran once, after the individuals: one data source per group
         # code, and (group maker-checker on) the household review is now open.
         self.assertEqual(GroupDataSource.objects.filter(upload=upload).count(), 2)
         self.assertEqual(upload.status, IndividualDataSourceUpload.Status.WAITING_FOR_VERIFICATION)

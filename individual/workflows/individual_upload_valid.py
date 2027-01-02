@@ -61,17 +61,10 @@ BEGIN
         UPDATE individual_individualdatasourceupload SET status = 'FAIL' WHERE "UUID" = current_upload_id;
     ELSE
         -- If no invalid entries, then proceed with the data manipulation
-        WITH new_entry AS (
-            INSERT INTO individual_individual(
-                "UUID", "isDeleted", version, "UserCreatedUUID", "UserUpdatedUUID",
-                "Json_ext", first_name, last_name, dob, location_id
-            )
-            SELECT gen_random_uuid(), false, 1, userUUID, userUUID,
-                   "Json_ext",
-                   "Json_ext"->>'first_name',
-                   "Json_ext" ->> 'last_name',
-                   to_date("Json_ext" ->> 'dob', 'YYYY-MM-DD'),
-                   loc."LocationId"
+        -- Each row gets the id of its individual before the insert, so that identical rows each keep their own
+        WITH staged AS (
+            SELECT DISTINCT ON (ds."UUID")
+                   ds."UUID" AS row_id, gen_random_uuid() AS new_individual_id, ds."Json_ext", loc."LocationId"
             FROM individual_individualdatasource AS ds
             LEFT JOIN "tblLocations" AS loc
                     ON loc."LocationName" = ds."Json_ext"->>'location_name'
@@ -82,30 +75,37 @@ BEGIN
                 AND ds.individual_id IS NULL
                 AND ds."isDeleted" = False
                 AND ds.validations ->> 'validation_errors' = '[]'
-            RETURNING "UUID", "Json_ext"
+        ), new_entry AS (
+            INSERT INTO individual_individual(
+                "UUID", "isDeleted", version, "UserCreatedUUID", "UserUpdatedUUID",
+                "Json_ext", first_name, last_name, dob, location_id
+            )
+            SELECT new_individual_id, false, 1, userUUID, userUUID,
+                   "Json_ext",
+                   "Json_ext"->>'first_name',
+                   "Json_ext" ->> 'last_name',
+                   to_date("Json_ext" ->> 'dob', 'YYYY-MM-DD'),
+                   "LocationId"
+            FROM staged
         )
         UPDATE individual_individualdatasource
-        SET individual_id = ne."UUID"
-        FROM new_entry ne
-        WHERE individual_individualdatasource.upload_id = current_upload_id
-          AND individual_individualdatasource.individual_id IS NULL
-          AND individual_individualdatasource."isDeleted" = False
-          AND individual_individualdatasource."Json_ext" = ne."Json_ext"
-          AND validations ->> 'validation_errors' = '[]';
+        SET individual_id = staged.new_individual_id
+        FROM staged
+        WHERE individual_individualdatasource."UUID" = staged.row_id;
 
-        -- Calculate counts of valid and total entries
+        -- Calculate counts of written and total entries
         SELECT count(*) INTO total_valid_entries
         FROM individual_individualdatasource
         WHERE upload_id = current_upload_id
           AND "isDeleted" = FALSE
-          AND COALESCE(validations ->> 'validation_errors', '[]') = '[]';
+          AND individual_id IS NOT NULL;
 
         SELECT count(*) INTO total_entries
         FROM individual_individualdatasource
         WHERE upload_id = current_upload_id
           AND "isDeleted" = FALSE;
 
-        -- Change status to SUCCESS if no invalid items, change to PARTIAL_SUCCESS otherwise
+        -- Change status to SUCCESS if every row is written, change to PARTIAL_SUCCESS otherwise
             UPDATE individual_individualdatasourceupload
             SET
                 status = CASE
@@ -177,17 +177,10 @@ BEGIN
         UPDATE individual_individualdatasourceupload SET status = 'FAIL' WHERE "UUID" = current_upload_id;
     ELSE
         -- If no invalid entries, then proceed with the data manipulation, considering the accepted filter
-        WITH new_entry AS (
-            INSERT INTO individual_individual(
-                "UUID", "isDeleted", version, "UserCreatedUUID", "UserUpdatedUUID",
-                "Json_ext", first_name, last_name, dob, location_id
-            )
-            SELECT gen_random_uuid(), false, 1, userUUID, userUUID,
-                   "Json_ext",
-                   "Json_ext"->>'first_name',
-                   "Json_ext" ->> 'last_name',
-                   to_date("Json_ext" ->> 'dob', 'YYYY-MM-DD'),
-                   loc."LocationId"
+        -- Each row gets the id of its individual before the insert, so that identical rows each keep their own
+        WITH staged AS (
+            SELECT DISTINCT ON (ds."UUID")
+                   ds."UUID" AS row_id, gen_random_uuid() AS new_individual_id, ds."Json_ext", loc."LocationId"
             FROM individual_individualdatasource AS ds
             LEFT JOIN "tblLocations" AS loc
                     ON loc."LocationName" = ds."Json_ext"->>'location_name'
@@ -198,18 +191,24 @@ BEGIN
                 AND ds.individual_id IS NULL
                 AND ds."isDeleted" = False
                 AND ds.validations ->> 'validation_errors' = '[]'
-            AND (accepted IS NULL OR "UUID" = ANY(accepted))
-            RETURNING "UUID", "Json_ext"
+                AND (accepted IS NULL OR ds."UUID" = ANY(accepted))
+        ), new_entry AS (
+            INSERT INTO individual_individual(
+                "UUID", "isDeleted", version, "UserCreatedUUID", "UserUpdatedUUID",
+                "Json_ext", first_name, last_name, dob, location_id
+            )
+            SELECT new_individual_id, false, 1, userUUID, userUUID,
+                   "Json_ext",
+                   "Json_ext"->>'first_name',
+                   "Json_ext" ->> 'last_name',
+                   to_date("Json_ext" ->> 'dob', 'YYYY-MM-DD'),
+                   "LocationId"
+            FROM staged
         )
         UPDATE individual_individualdatasource
-        SET individual_id = ne."UUID"
-        FROM new_entry ne
-        WHERE individual_individualdatasource.upload_id = current_upload_id
-          AND individual_individualdatasource.individual_id IS NULL
-          AND individual_individualdatasource."isDeleted" = False
-          AND individual_individualdatasource."Json_ext" = ne."Json_ext"
-          AND validations ->> 'validation_errors' = '[]'
-          AND (accepted IS NULL OR individual_individualdatasource."UUID" = ANY(accepted));
+        SET individual_id = staged.new_individual_id
+        FROM staged
+        WHERE individual_individualdatasource."UUID" = staged.row_id;
     END IF;
 END $$;
 """
