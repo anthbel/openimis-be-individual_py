@@ -158,12 +158,12 @@ file from `default_storage`: the backend and the workers must share its storage
    individuals, and against other uploads still pending. Because comparison
    happens after all chunks are in, a duplicate split across chunks is found.
 3. **Review**: the usual maker-checker task (or an immediate import).
-4. **Import** (per chunk): individuals are created from the accepted valid rows
-   and linked to their row by id.
+4. **Import** (one transaction): individuals are created from the accepted valid
+   rows, chunk by chunk, and linked to their row by id, then grouped.
 
 | Config key | Default | Meaning |
 |---|---|---|
-| `individual_import_pipeline_executor` | `auto` | `auto` (the fastest available: `celery` when async mutations are on, `inline` otherwise), `inline`, `process` (local process pool, for validation; the import runs inline in the approval) or `celery` (one task per chunk for validation and for import; the last import chunk runs the group step) |
+| `individual_import_pipeline_executor` | `auto` | `auto` (the fastest available: `celery` when async mutations are on, `inline` otherwise), `inline`, `process` (local process pool, for validation; the import runs inline in the approval) or `celery` (one task per chunk for validation, one task for the import and its groups) |
 | `individual_import_pipeline_chunk_size` | `5000` | rows per chunk |
 | `individual_import_pipeline_workers` | `4` | processes for the `process` executor |
 | `individual_import_pipeline_dispatch` | `worker` | `celery` executor only: `worker` reads the file and queues its chunks in a worker, so the request returns at once; `request` does it in the request |
@@ -179,7 +179,8 @@ import of 970,125 individuals 213 s, about 550 MB in the parent process.
 `status` moves `TRIGGERED` → `IN_PROGRESS` → `WAITING_FOR_VERIFICATION` →
 (approval) `IN_PROGRESS` → `SUCCESS` / `PARTIAL_SUCCESS` / `FAIL`; `progress` is
 `{"stage": "validation" | "import", "done", "total", "duplicates"}` for pipeline
-uploads (`total` is null while the file is still being read). The approval
+uploads (`total` is null while the file is still being read; the import counts
+its approved imports, each written at once). The approval
 mutation completing only means the import is queued: the upload status says when
 it is done. The upload history dialog polls while an upload is running.
 
@@ -187,11 +188,30 @@ An upload's individuals and groups are written in one transaction. When a receiv
 `group_service.precheck_upload` signal refuses the upload, or an error stops it, none of them is written: the
 status is `FAIL`, `error` holds the reason, and the approval task is `FAILED` with the same reason under
 `completion_error` of its `json_ext`. The signal is sent before the first individual is written, with the groups
-the file names. Three cases write in more than one transaction: a partial approval writes each vote on its own, a
-group task writes the groups once it is approved, after the individuals, and an import queued to celery writes its
-individuals chunk by chunk, then all its groups together. The task of a queued import is `COMPLETED` once its
-chunks are queued, and stays so when a chunk or the groups then fail: only the upload is `FAIL`, with the reason in
-`error`.
+the file names and, for an update, every individual it changes, whether or not its row names a group. Two cases write
+in more than one transaction: a partial approval writes each vote on its own, and a group task writes the groups once
+it is approved, after the individuals. An import queued to celery runs in one task. The approval task is `COMPLETED`
+once that task is queued and becomes `FAILED` when the import is then refused or stops.
+
+A row that a reviewer rejects is deleted and no later decision writes it, unless it was already written. A row already
+written is not written again by a later vote or by the approval of the whole task.
+
+The status of a pipeline upload follows the rows that were written. While a valid row has no individual, the upload is
+`IN_PROGRESS` when another of its imports is queued, `FAIL` when one failed, and `WAITING_FOR_VERIFICATION` otherwise
+(a partial approval). Once every valid row has one it is `SUCCESS`, or `PARTIAL_SUCCESS` when the file also has
+invalid rows.
+The SQL workflows compare the rows written with the rows of the file when the whole task is approved; a vote leaves the
+status as it is.
+
+When the task queue does not answer, the upload is `FAIL` with the reason under `pipeline` of `error`, and nothing was
+written. If an approval asked for the import, its task is open again without that approval or those votes: the same
+approval, given again, runs the import. If the file was being validated, or needs no approval, upload it again.
+An import that failed after it was queued leaves its task `FAILED`, which takes no further approval: the file is
+uploaded again, without the rows that earlier votes wrote. An import whose worker stopped leaves the upload
+`IN_PROGRESS`. When the whole task was approved, run its celery task again: `celery -A openIMIS call
+individual.import_pipeline.import_rows --args '["<upload id>", "<user id>"]'`. It imports the rows that have no
+individual and groups them; run twice, it creates nobody twice.
+
 The reporting index receives the individuals once they are committed.
 
 ## Upload visibility

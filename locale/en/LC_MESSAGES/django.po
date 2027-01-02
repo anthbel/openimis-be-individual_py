@@ -182,6 +182,10 @@ msgstr "The same persons or households were being changed at the same time."
 msgid "The data could not be saved."
 msgstr "The data could not be saved."
 
+#: individual/import_pipeline.py:156
+msgid "The import was not started: the task queue did not answer."
+msgstr "The import was not started: the task queue did not answer."
+
 #: individual/views.py:43
 msgid "Invalid file type. Allowed: .csv, .xlsx"
 msgstr "Invalid file type. Allowed: .csv, .xlsx"

@@ -45,12 +45,20 @@ def _mark_refused(upload_id, reason, user):
     upload.save(user=user)
 
 
+def _lock_record(upload_id):
+    """Locks the upload's record until the caller's transaction ends, so that what its votes, imports and group task
+    write is written one after the other. The upload row stays free for a workflow that runs in another process."""
+    list(IndividualDataUploadRecords.objects.select_for_update().filter(data_upload_id=upload_id).values_list("id"))
+
+
 @contextmanager
 def written_whole(upload_id, user):
     """Writes what an upload writes in one transaction: refused or stopped, it writes none of it. The reason of a
-    refusal is kept on the upload, and the locks the receivers take last until the end of the block."""
+    refusal is kept on the upload, and the locks the receivers take last until the end of the block. The upload's
+    record is locked first: two of its imports, or an import and its group task, run one after the other."""
     try:
         with transaction.atomic():
+            _lock_record(upload_id)
             yield
     except GroupStepRefused as refusal:
         _mark_refused(upload_id, failure_reason(refusal), user)
@@ -139,14 +147,17 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
     grouped_individuals = None
 
     def run_workflow(self):
+        self.write_whole(super().run_workflow)
+
+    def write_whole(self, write_individuals):
         """Sends ``group_service.precheck_upload``, writes the individuals, then groups them, as a whole.
 
-        The receivers are asked about the groups the staged rows name before any individual is written. A deferred
-        workflow is asked about here; its own tasks write the individuals and group them.
+        The receivers are asked about the groups and the individuals the staged rows name before any individual is
+        written. They are asked about a deferred workflow here, and again by the task that writes it.
         """
         with written_whole(self.upload_id, self.user):
             self._precheck_staged_rows()
-            super().run_workflow()
+            write_individuals()
             if not self.workflow_deferred:
                 self.run_group_step()
 
@@ -159,9 +170,10 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
             _precheck_group_step(GroupService(self.user), self.upload_id, data_sources)
 
     def _staged_rows(self):
-        """The rows the workflow writes: valid, not rejected, and accepted when the approval names its rows."""
+        """The rows the workflow writes: valid, not rejected, not written yet, and accepted when the approval names
+        its rows."""
         rows = IndividualDataSource.objects.filter(
-            upload_id=self.upload_id, is_deleted=False, validations__validation_errors=[])
+            upload_id=self.upload_id, individual__isnull=True, is_deleted=False, validations__validation_errors=[])
         return rows if self.accepted is None else rows.filter(id__in=self.accepted)
 
     def _updated_individuals(self, rows):
@@ -169,19 +181,21 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
         return {}
 
     def _planned_group_sources(self):
-        """The ``GroupDataSource`` rows the group step makes of the staged rows, unsaved: one per group code, with
-        the members of the group and the individuals the rows update."""
-        rows = list(self._with_group_code(self._staged_rows()).values(
+        """Unsaved ``GroupDataSource`` rows: those the group step makes of the staged rows, one per group code, with
+        the members of the group and the individuals the rows update, then one without a code, with the individuals
+        that rows without a code update. An individual that a row updates has ``updated`` set."""
+        rows = list(self._staged_rows().values(
             'id', code=F(f'json_ext__{self.group_aggregation_column}'), named_id=F('json_ext__ID'),
             role=F(f'json_ext__{self.individual_role_str}'),
             recipient_info=F(f'json_ext__{self.recipient_info_str}')))
         updated = self._updated_individuals(rows)
-        uploaded = {}
+        uploaded, ungrouped = {}, {}
         for row in rows:
-            members = uploaded.setdefault(row['code'], {})
+            members = ungrouped if row['code'] in (None, '') else uploaded.setdefault(row['code'], {})
             if row['id'] in updated:
                 individual_id = updated[row['id']]
-                members[individual_id] = self._individual_data(individual_id, row['role'], row['recipient_info'])
+                members[individual_id] = {
+                    **self._individual_data(individual_id, row['role'], row['recipient_info']), 'updated': True}
         groups = {}
         for group_id, code in Group.objects.filter(
                 code__in=[str(code) for code in uploaded]).order_by('pk').values_list('id', 'code'):
@@ -198,6 +212,9 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
             if group_id:
                 json_ext['id'] = str(group_id)
             sources.append(GroupDataSource(upload_id=self.upload_id, json_ext=json_ext))
+        if ungrouped:
+            sources.append(GroupDataSource(
+                upload_id=self.upload_id, json_ext={'individuals_data': list(ungrouped.values()), 'code': None}))
         return sources
 
     def _read_group_aggregation_column(self):
@@ -414,9 +431,6 @@ class BaseGroupColumnAggregationClass(ItemsUploadTaskCompletionEvent):
 
 class IndividualItemsImportTaskCompletionEvent(BaseGroupColumnAggregationClass):
 
-    def _staged_rows(self):
-        return super()._staged_rows().filter(individual__isnull=True)
-
     def _planned_group_sources(self):
         """None when another column groups the rows: their groups are all new, under generated codes."""
         return super()._planned_group_sources() if self.group_aggregation_column == self.group_code_str else []
@@ -456,7 +470,33 @@ class IndividualItemsUploadTaskCompletionEvent(BaseGroupColumnAggregationClass):
         self._clean_json_ext()
 
 
-def _fail_task(task_id, user, reason):
+def individuals_task(upload_id):
+    """The task that approves the individuals an upload creates, locked; None when they need no approval."""
+    record = IndividualDataUploadRecords.objects.get(data_upload_id=upload_id, is_deleted=False)
+    return Task.objects.select_for_update(of=('self',)).filter(
+        business_event=IndividualConfig.validation_import_valid_items, entity_id=str(record.id), is_deleted=False,
+    ).first()
+
+
+def reopen_task(task, user, accepted):
+    """Gives back the approval of the rows ``accepted``, or of the whole task when None: a task it completed is open
+    again, and the votes that gave it are removed, so that the same rows can be accepted again."""
+    vote_by_vote = accepted is not None and not task.flow_id
+    given_back = set(accepted or ())
+    if task.status == Task.Status.COMPLETED and not vote_by_vote:
+        task.status = Task.Status.ACCEPTED
+    votes = {}
+    for user_id, vote in (task.business_status or {}).items():
+        if isinstance(vote, dict):
+            votes[user_id] = {
+                **vote, 'ACCEPT': [row_id for row_id in vote.get('ACCEPT', []) if row_id not in given_back]}
+        elif vote_by_vote:
+            votes[user_id] = vote
+    task.business_status = votes
+    task.save(user=user)
+
+
+def fail_task(task_id, user, reason):
     """Sets the task FAILED, with ``reason`` under ``completion_error`` of its json_ext."""
     task = Task.objects.get(id=task_id)
     task.status = Task.Status.FAILED
@@ -472,7 +512,7 @@ def _fail_upload_and_task(upload_record, task_id, user, exc):
     data_upload.error = failure_error(data_upload.id, {"Task Resolve": reason})
     # Todo: this should be changed to system user
     data_upload.save(username=data_upload.user_updated.username)
-    _fail_task(task_id, user, reason)
+    fail_task(task_id, user, reason)
 
 
 def _upload_outcome(upload_record):
@@ -487,7 +527,7 @@ def _fail_task_of_refused_rows(upload_record, task_id, user, before):
     status, error = outcome = _upload_outcome(upload_record)
     if status == IndividualDataSourceUpload.Status.FAIL and outcome != before:
         refused = (error or {}).get('errors') or {}
-        _fail_task(task_id, user, str(refused.get('error') or NOT_SAVED))
+        fail_task(task_id, user, str(refused.get('error') or NOT_SAVED))
 
 
 def on_task_complete_action(business_event, **kwargs):
@@ -535,6 +575,7 @@ def on_task_complete_action(business_event, **kwargs):
                 universe = set(str(i) for i in IndividualDataSource.objects.filter(
                     upload_id=upload_id, is_deleted=False).values_list('id', flat=True))
             accepted_ids = list(universe - rejected)
+            _delete_rejected(universe & rejected, upload_id, task_obj.source)
             logger.info(
                 "individual.flow: task %s completion restricted to %s surviving "
                 "record(s) of %s (%s rejected during the approval flow)",
@@ -581,20 +622,17 @@ def on_task_complete_import_validated(**kwargs):
     on_task_complete_action(IndividualConfig.validation_import_group_valid_items, **kwargs)
 
 
-def _delete_rejected(uuids_list, task_source):
-    # Use soft delete to remove atomic tasks, it's not possible to mark them on level of Individual.
-    model = IndividualDataSource
+def _delete_rejected(row_ids, upload_id, task_source):
+    """Soft-deletes the rows of the upload a vote rejects, which no later decision writes. A row already written
+    stays: its individual or group exists. The upload's record is locked before the rows, as by an import."""
+    if not row_ids:
+        return
+    rows = IndividualDataSource.objects.filter(individual__isnull=True)
     if task_source == 'import_group_valid_items':
-        model = GroupDataSource
-
-    sources_to_update = model.objects.filter(id__in=uuids_list)
-
-    # Set is_deleted to True for each instance
-    for source in sources_to_update:
-        source.is_deleted = True
-
-    # Perform the bulk update
-    model.objects.bulk_update(sources_to_update, ['is_deleted'], batch_size=1000)
+        rows = GroupDataSource.objects.filter(group__isnull=True)
+    with transaction.atomic():
+        _lock_record(upload_id)
+        rows.filter(id__in=row_ids, upload_id=upload_id).update(is_deleted=True)
 
 
 def _complete_task_for_accepted(_task, accept, user):
@@ -658,7 +696,7 @@ def _resolve_task_any(_task: Task, _user):
             accept = _task.business_status[user_id_str].get('ACCEPT', [])
             reject = _task.business_status[user_id_str].get('REJECT', [])
 
-        _delete_rejected(reject, _task.source)
+        _delete_rejected(reject, _task.entity.data_upload_id, _task.source)
         _complete_task_for_accepted(_task, accept, _user)
 
 

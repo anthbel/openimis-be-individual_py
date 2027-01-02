@@ -64,6 +64,8 @@ class UploadFixtures:
         self.calls.append({
             "households": {row["code"]: row.get("id") for row in rows},
             "persons": persons,
+            "updated": {data["individual_id"] for row in rows for data in row["individuals_data"]
+                        if data.get("updated")},
             "last_names": set(Individual.objects.filter(id__in=persons).values_list("last_name", flat=True)),
         })
         if self.refuse(self.calls[-1]):
@@ -145,17 +147,19 @@ class UpdateUploadTest(UploadFixtures, TestCase):
                            self.row(self.person("Founder"), "WHOLE-NEW", "HEAD"))
 
     def test_the_receivers_are_asked_about_every_household_before_a_person_is_written(self):
-        other = self.person("Other")
-        upload = self.upload(self.row(self.newcomer, "WHOLE-H"), self.row(other, "WHOLE-NEW"), self.row(
-            self.person("Alone")))
+        other, alone = self.person("Other"), self.person("Alone")
+        upload = self.upload(self.row(self.newcomer, "WHOLE-H"), self.row(other, "WHOLE-NEW"), self.row(alone))
         self.approve(upload)
+        households = {"WHOLE-H": str(self.household.id), "WHOLE-NEW": None}
+        grouped = {str(self.head.id), str(self.newcomer.id), str(other.id)}
+        updated = {str(person.id) for person in (self.newcomer, other, alone)}
+        # The individuals of the rows without a household code come under no code.
         self.assertEqual(self.calls[0], {
-            "households": {"WHOLE-H": str(self.household.id), "WHOLE-NEW": None},
-            "persons": {str(self.head.id), str(self.newcomer.id), str(other.id)},
+            "households": {**households, None: None}, "persons": grouped | {str(alone.id)}, "updated": updated,
             "last_names": {"Stored"}})
-        # The rows asked about before the writes are those the group step then makes.
-        for key in ("households", "persons"):
-            self.assertEqual(self.calls[1][key], self.calls[0][key])
+        # The other rows asked about before the writes are those the group step then makes.
+        self.assertEqual({key: self.calls[1][key] for key in ("households", "persons", "updated")},
+                         {"households": households, "persons": grouped, "updated": set()})
 
     def test_an_accepted_upload_writes_the_persons_and_their_household(self):
         upload = self.upload(self.row(self.newcomer, "WHOLE-H"))
@@ -216,17 +220,27 @@ class UpdateUploadTest(UploadFixtures, TestCase):
     def test_an_error_while_the_persons_are_written_stops_an_upload_without_households(self):
         upload = self.upload(self.row(self.head), self.row(self.newcomer, dob="not a date"))
         task = self.approve(upload)
-        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.calls), 1)
         self.assert_nothing_written(upload, {"Task Resolve": NOT_SAVED})
         self.assert_failed(task, NOT_SAVED)
 
-    def test_an_upload_without_households_updates_its_persons_and_asks_nothing(self):
-        upload = self.upload(self.row(self.head), self.row(self.newcomer))
+    def test_an_upload_without_households_is_asked_about_then_updates_its_persons(self):
+        upload = self.upload(self.row(self.head), self.row(self.newcomer, group_code=""))
+        persons = {str(self.head.id), str(self.newcomer.id)}
         task = self.approve(upload)
         upload.refresh_from_db()
         task.refresh_from_db()
-        self.assertEqual((upload.status, task.status, self.calls), (Status.SUCCESS, Task.Status.COMPLETED, []))
+        self.assertEqual((upload.status, task.status), (Status.SUCCESS, Task.Status.COMPLETED))
+        self.assertEqual(self.calls, [{"households": {None: None}, "persons": persons, "updated": persons,
+                                       "last_names": {"Stored"}}])
         self.assertEqual([last_name for last_name, _ in self.stored(self.head, self.newcomer)], ["Uploaded"] * 2)
+
+    def test_an_upload_without_households_that_is_refused_writes_nothing(self):
+        self.refuse = lambda call: str(self.head.id) in call["updated"]
+        upload = self.upload(self.row(self.head), self.row(self.newcomer))
+        task = self.approve(upload)
+        self.assert_nothing_written(upload, {"group_step": REFUSAL, "Task Resolve": REFUSAL})
+        self.assert_failed(task, REFUSAL)
 
     def test_an_unknown_person_fails_the_upload_and_its_task(self):
         unknown = Individual(id=uuid.uuid4(), first_name="Unknown")
@@ -424,7 +438,7 @@ class VotesAfterAFailureTest(UploadFixtures, TestCase):
 
 
 class GroupsWrittenApartTest(UploadFixtures, TestCase):
-    """Groups written after their individuals, by the group task or by the last task of a queued import."""
+    """Groups written after their individuals, by the group task or by a queued import."""
 
     def failing_at_the_second_group(self):
         create, created = GroupService.create, []
@@ -452,13 +466,13 @@ class GroupsWrittenApartTest(UploadFixtures, TestCase):
                          (Status.FAIL, {"Task Resolve": "group service down"}, 0))
         self.assert_failed(task, "group service down")
 
-    def test_the_last_task_of_a_queued_import_stopped_by_an_error_writes_no_group(self):
+    def test_a_queued_import_stopped_by_an_error_while_it_groups_writes_nobody(self):
         upload = self.upload(self.row("One", "WHOLE-N1"), self.row("Two", "WHOLE-N2"),
                              workflow=import_pipeline.PIPELINE_IMPORT_WORKFLOW)
-        import_pipeline.run_import(upload.id, self.user.id)
         with self.failing_at_the_second_group(), self.group_approval(False), self.assertRaises(RuntimeError):
-            import_pipeline.finish_import(str(upload.id), str(self.user.id))
+            import_pipeline.run_queued_import(str(upload.id), str(self.user.id))
         self.assertEqual(self.new_groups(), 0)
+        self.assertFalse(Individual.objects.filter(last_name="Uploaded").exists())
 
 
 class ImportUploadTest(UploadFixtures, TestCase):
@@ -479,7 +493,7 @@ class ImportUploadTest(UploadFixtures, TestCase):
                                    (import_pipeline.PIPELINE_IMPORT_WORKFLOW, "inline"),
                                    (import_pipeline.PIPELINE_IMPORT_WORKFLOW, "celery")):
             with self.subTest(workflow=workflow, executor=executor), \
-                    mock.patch("individual.tasks.import_chunk_task.delay") as queued, \
+                    mock.patch("individual.tasks.import_rows_task.delay") as queued, \
                     self.captureOnCommitCallbacks(execute=True):
                 self.calls.clear()
                 upload, task = self.approve_import(workflow, executor)
