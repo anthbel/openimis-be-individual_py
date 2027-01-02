@@ -44,6 +44,7 @@ BEGIN
         SELECT ("Json_ext" ->> 'ID')::UUID as individual_uuid,  row_number() OVER (ORDER BY "UUID") AS ordinal, "UUID"
         FROM individual_individualdatasource
         WHERE upload_id = current_upload_id
+        AND "isDeleted" = False
     ) AS f
     WHERE not individual_uuid in (select "UUID" from individual_individual ii);
 
@@ -76,6 +77,8 @@ BEGIN
                     AND loc."ValidityTo" IS NULL
             WHERE individual_individual."UUID" = (ids."Json_ext" ->> 'ID')::UUID
             AND ids.upload_id = current_upload_id
+            AND ids.individual_id IS NULL
+            AND ids."isDeleted" = False
             AND validations ->> 'validation_errors' = '[]'
             returning individual_individual."UUID", ids."UUID" as "individualdatasource_id")
 
@@ -88,7 +91,7 @@ BEGIN
         and individual_individualdatasource."UUID" = u.individualdatasource_id
         and validations ->> 'validation_errors' = '[]';
 
-            -- Change status to SUCCESS if no invalid items, change to PARTIAL_SUCCESS otherwise
+            -- SUCCESS when every row left is written: one invalid, or naming the individual of another row, is not
             UPDATE individual_individualdatasourceupload
             SET
                 status = CASE
@@ -97,7 +100,7 @@ BEGIN
                         FROM individual_individualdatasource
                         WHERE upload_id=current_upload_id
                             AND "isDeleted"=FALSE
-                            AND validations ->> 'validation_errors' = '[]'
+                            AND individual_id IS NOT NULL
                     ) = (
                         SELECT count(*)
                         FROM individual_individualdatasource
@@ -137,6 +140,7 @@ BEGIN
         SELECT ("Json_ext" ->> 'ID')::UUID as individual_uuid,  row_number() OVER (ORDER BY "UUID") AS ordinal, "UUID"
         FROM individual_individualdatasource
         WHERE upload_id = current_upload_id
+        AND "isDeleted" = False
         AND ("UUID" = ANY(accepted)) /* Filter based on accepted if not NULL */
     ) AS f
     WHERE not individual_uuid in (select "UUID" from individual_individual ii);
@@ -169,6 +173,8 @@ BEGIN
                     AND loc."ValidityTo" IS NULL
             WHERE individual_individual."UUID" = (ids."Json_ext" ->> 'ID')::UUID
             AND ids.upload_id = current_upload_id
+            AND ids.individual_id IS NULL
+            AND ids."isDeleted" = False
             AND (ids."UUID" = ANY(accepted))
             AND validations ->> 'validation_errors' = '[]'
             RETURNING individual_individual."UUID", ids."UUID" as individualdatasource_id)
